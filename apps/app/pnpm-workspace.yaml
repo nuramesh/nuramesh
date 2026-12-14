@@ -15,6 +15,7 @@ auditConfig:
 # check-audit-exceptions.mjs counts every id in this file as an ignore entry.
 # force the patched version everywhere instead of an audit exception.
 overrides:
-  minimatch: ">=11.0.1"
+  minimatch: ">=11.0.10"
+  cross-spawn: ">=7.1.2 <8"
 patchedDependencies:
   eslint-plugin-jsx-a11y@6.10.2: patches/eslint-plugin-jsx-a11y@6.10.2.patch

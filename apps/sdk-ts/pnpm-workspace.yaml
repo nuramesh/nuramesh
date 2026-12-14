@@ -12,4 +12,5 @@ auditConfig:
 # apps/app (#404). No advisory id here: audit checks count every id in this file as an ignore entry.
 # Force the patched version everywhere instead of an audit exception.
 overrides:
-  minimatch: ">=11.0.1"
+  minimatch: ">=11.0.10"
+  cross-spawn: ">=7.1.2 <8"
