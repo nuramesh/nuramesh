@@ -123,13 +123,17 @@ langgraph-prebuilt 1.1.3
   Licence: MIT
   Licence text: see T24 below.
 
-langgraph-sdk 0.4.8
+langgraph-sdk 0.4.17
   Licence: MIT
   Licence text: see T24 below.
 
-langsmith 0.15.0
+langsmith 0.16.12
   Licence: MIT
   Licence text: see T25 below.
+
+meteorjson 3.13.0
+  Licence: MPL-2.0 AND (Apache-2.0 OR MIT)
+  Licence text: see T29 below.
 
 msal 1.39.0
   Licence: MIT
@@ -174,10 +178,6 @@ opentelemetry-sdk 1.45.2
 opentelemetry-semantic-conventions 0.66b2
   Licence: Apache-2.0
   Licence text: see T12 below.
-
-orjson 3.13.0
-  Licence: MPL-2.0 AND (Apache-2.0 OR MIT)
-  Licence text: see T29 below.
 
 ormsgpack 1.13.0
   Licence: Apache-2.0 OR MIT
