@@ -35,7 +35,10 @@ client = [
 langgraph = [
     "langgraph>=1.2.22,<2",
     "langchain-core>=1.8.0,<2",
-    "langsmith>=0.14.17,<1",
+    # the first releases that use meteorjson instead of orjson, which has unfixed advisories;
+    # langgraph-sdk is named only to hold that floor for a user's own resolver
+    "langsmith>=0.16.11,<1",
+    "langgraph-sdk>=0.4.16,<1",
 ]
 server = [
     "fastapi>=0.162.7,<1",
