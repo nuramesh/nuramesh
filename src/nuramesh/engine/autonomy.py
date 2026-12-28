@@ -68,9 +68,23 @@ from nuramesh.core.proposals import (
     proposals_for,
     settings_at,
 )
-from nuramesh.core.scorecard import ScorecardError, SubjectScope, config_at, make_period, scorecard
+from nuramesh.core.scorecard import (
+    Period,
+    ScorecardError,
+    SubjectScope,
+    config_at,
+    make_period,
+    scorecard,
+)
 from nuramesh.engine.content import REASON_DAYS, ContentService
-from nuramesh.stores.base import EventDraft, ProjectionError, Store, UnitOfWork
+from nuramesh.stores.base import (
+    BadTimeError,
+    EntryFilter,
+    EventDraft,
+    ProjectionError,
+    Store,
+    UnitOfWork,
+)
 
 ORG_KINDS = frozenset(AUTONOMY_KINDS | {KIND_PROMOTION, KIND_FLOOR})
 SYSTEM = "system"
@@ -95,7 +109,10 @@ class AutonomyUnavailable(AutonomyError):
 
 
 class AutonomyScanBound(AutonomyUnavailable):
-    """More than `SCAN_BOUND` entries to read (scorecards answer 422 `range_too_large`)."""
+    """More than `SCAN_BOUND` entries to read.
+
+    Grants, demotion and proposals fail closed on it; the scorecard has no bound.
+    """
 
 
 def org_stream(org_id: str) -> str:
@@ -337,14 +354,17 @@ def config_expiry_warning(
 # -- reading the ledger of one organization ------------------------------------------------------
 
 
-def org_entries(uow: UnitOfWork, org_id: str, after: int | None = None) -> list[Entry]:
+def org_entries(
+    uow: UnitOfWork | Store, org_id: str, after: int | None = None, *, bounded: bool = True
+) -> list[Entry]:
     """The evidence entries that belong to the organization: its own stream and the streams of
     runs that started under it, from the autonomy projection (only the kinds the reads look at,
     one indexed read each). With `after`, entries committed after that position plus the
     organization stream and the run context (`policy.decided`, `task.transitioned`,
     `run.started`) from before it, because a verdict is credited to the assignee of its task at
     that time and a denial joins the `policy.decided` entry of its approval. More than
-    `SCAN_BOUND` entries, or a projection that disagrees with the ledger: unavailable."""
+    `SCAN_BOUND` entries (unless `bounded` is false: the scorecard, a cost read, never fails for
+    volume), or a projection that disagrees with the ledger: unavailable."""
     try:
         rows = uow.autonomy_events(org_id)
     except ProjectionError as exc:
@@ -357,12 +377,14 @@ def org_entries(uow: UnitOfWork, org_id: str, after: int | None = None) -> list[
     # position (read as 0) and must not be dropped by it (spec 9: never a partial number).
     if after is None:
         kept = [Entry(p, e) for p, e in rows]
-        if len(kept) > SCAN_BOUND:
+        if bounded and len(kept) > SCAN_BOUND:
             raise AutonomyScanBound()
         return kept
     kept = [
         Entry(p, e) for p, e in rows if p > after or e.stream == stream or e.type in _CONTEXT_TYPES
     ]
+    if not bounded:
+        return kept
     if sum(1 for x in kept if x.pos > after) > SCAN_BOUND:
         raise AutonomyScanBound()
     if sum(1 for x in kept if x.pos <= after and x.event.stream == stream) > SCAN_BOUND:
@@ -373,6 +395,74 @@ def org_entries(uow: UnitOfWork, org_id: str, after: int | None = None) -> list[
 _CONTEXT_TYPES = frozenset({"policy.decided", "task.transitioned", "run.started"})
 
 
+def _budget_events(store: Store, entries: Sequence[Entry], period: Period) -> list[LedgerEvent]:
+    """The `budget.reserved` and `budget.settled` entries a scorecard's costs may need (cost spec
+    1; the projection holds no budget entry): those of the tasks done in the period and of the
+    tasks with a late answer, and every settlement of ANY basis inside the period on any
+    task (or none) of the organization's runs, with the reservations it names: a charge with no
+    `model.called` (a crash, the reconciler, a stopped run, a failed record stage) must not be
+    hidden. Read from the store, never inside a write unit of work (no write lock is taken). A
+    call of a task done before the period is outside the period and is not counted."""
+    wanted: set[tuple[str, str]] = set()
+    for item in entries:
+        e = item.event
+        if e.run_id is None or e.task_id is None:
+            continue
+        done = e.type == "task.transitioned" and e.payload.get("to") == "done"
+        late = e.type == "model.called" and e.payload.get("outcome") == "settled_late"
+        if late or (done and period.contains(e.at)):
+            wanted.add((e.run_id, e.task_id))
+    found: dict[tuple[str, int], LedgerEvent] = {
+        (e.stream, e.seq): e
+        for run_id, task_id in sorted(wanted)
+        for e in store.task_events(run_id, task_id)
+        if e.type in (EventType.BUDGET_RESERVED.value, EventType.BUDGET_SETTLED.value)
+    }
+    for run_id in sorted({i.event.run_id for i in entries if i.event.run_id is not None}):
+        stream = f"run:{run_id}"
+        store.check_stream_times(stream)  # a filtered read would pass over a damaged entry
+        settled = _read_all(
+            store,
+            stream,
+            EntryFilter(
+                types=(EventType.BUDGET_SETTLED.value,),
+                upto_seq=_ALL_SEQ,
+                as_of=period.as_of,
+                since=period.start,
+                before=period.end,
+            ),
+        )
+        if not settled:
+            continue
+        for e in settled:
+            found[(e.stream, e.seq)] = e
+        for e in _read_all(
+            store,
+            stream,
+            EntryFilter(
+                types=(EventType.BUDGET_RESERVED.value,), upto_seq=_ALL_SEQ, as_of=period.as_of
+            ),
+        ):
+            found[(e.stream, e.seq)] = e
+    return list(found.values())
+
+
+_ALL_SEQ = 2**62
+_PAGE = 500
+
+
+def _read_all(store: Store, stream: str, wanted: EntryFilter) -> list[LedgerEvent]:
+    """Every entry of one stream that matches `wanted`, a page at a time."""
+    out: list[LedgerEvent] = []
+    cursor = 0
+    while True:
+        page = store.read_entries(stream, wanted, after_seq=cursor, limit=_PAGE)
+        out.extend(page)
+        if len(page) < _PAGE:
+            return out
+        cursor = page[-1].seq
+
+
 def required_suites_of(config: EvalConfig | None) -> dict[str, frozenset[str]]:
     """Role to the suites it requires (what an `eval.scored` failure must name to be a trigger)."""
     if config is None:
@@ -380,7 +470,7 @@ def required_suites_of(config: EvalConfig | None) -> dict[str, frozenset[str]]:
     return {r.role: frozenset(r.suites) for r in config.requirements}
 
 
-def gate_kind_reader(uow: UnitOfWork) -> GateKindOf:
+def gate_kind_reader(uow: UnitOfWork | Store) -> GateKindOf:
     """The kind of the gate behind a `gate.completed` entry, looked up in the task's definition of
     done; a payload `kind` wins (fixtures); an unknown gate counts as `custom` (never silently
     dropped from a failure streak)."""
@@ -688,31 +778,34 @@ def read_scorecard(
     min_results: int,
     evals: EvalConfig | None,
 ) -> dict[str, Any]:
-    """One scorecard. `ScorecardError` for 400/404; 422 `range_too_large`, 503
-    `scorecard_unavailable` when the ledger cannot be read in full."""
+    """One scorecard. `ScorecardError` for 400/404; 503 `scorecard_unavailable` when the ledger
+    cannot be read in full. There is no size bound (a cost read never fails for volume): the
+    scorecard reads the organization's evidence entries from the autonomy projection, so its
+    memory is O(evidence entries of the organization), not O(page); it is slower, never refused."""
     period, minimum = make_period(start, end, as_of, min_results)
-    with store.transaction() as uow:
-        try:
-            entries = org_entries(uow, org_id)
-        except AutonomyScanBound as exc:
-            raise ScorecardError(422, "range_too_large", "more than 100000 entries") from exc
-        except AutonomyUnavailable as exc:
-            raise ScorecardError(503, "scorecard_unavailable", "an entry is unreadable") from exc
-        try:
-            rows = eval_rows(entries, evals, kind, subject, as_of)
-            return scorecard(
-                entries,
-                kind=kind,
-                subject=subject,
-                period=period,
-                min_results=minimum,
-                evals=rows,
-                required_suites=required_suites_of(evals),
-                gate_kind_of=gate_kind_reader(uow),
-                settings=_settings(entries, as_of),
-            )
-        except (KeyError, ValueError, TypeError, ArithmeticError) as exc:
-            raise ScorecardError(503, "scorecard_unavailable", "an entry is unreadable") from exc
+    # Reads only, from the store: a viewer never takes the write lock (the projection read is one
+    # read-only snapshot; the budget reads after it are filtered by `as_of`, so a later commit
+    # cannot change a number of the period).
+    try:
+        entries = org_entries(store, org_id, bounded=False)
+    except AutonomyUnavailable as exc:
+        raise ScorecardError(503, "scorecard_unavailable", "an entry is unreadable") from exc
+    try:
+        rows = eval_rows(entries, evals, kind, subject, as_of)
+        return scorecard(
+            entries,
+            kind=kind,
+            subject=subject,
+            period=period,
+            min_results=minimum,
+            evals=rows,
+            required_suites=required_suites_of(evals),
+            gate_kind_of=gate_kind_reader(store),
+            settings=_settings(entries, as_of),
+            budget_events=_budget_events(store, entries, period),
+        )
+    except (KeyError, ValueError, TypeError, ArithmeticError, BadTimeError) as exc:
+        raise ScorecardError(503, "scorecard_unavailable", "an entry is unreadable") from exc
 
 
 def read_proposals(

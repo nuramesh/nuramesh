@@ -26,6 +26,5 @@ paste them.
 
 ## What to expect
 
-The maintainers read issues and discussions and answer when they can, with no promise of a response time. Only the
-`main` branch is supported until the first release is published; after that, fixes go into the newest
-release.
+The maintainers read issues and discussions and answer when they can, with no promise of a response time.
+The latest published release and the `main` branch are supported; fixes go into the newest release.

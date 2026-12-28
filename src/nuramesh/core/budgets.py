@@ -47,7 +47,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
-from nuramesh.core.money import Money
+from nuramesh.core.money import CurrencyMismatchError, Money
 from nuramesh.core.org import OrgGraph, Slug
 from nuramesh.core.prices import MAX_TOKENS
 
@@ -554,6 +554,40 @@ def unblock(balance: BudgetBalance, new_limit: Money | None = None) -> BudgetBal
             f"(spent {lifted.spent})"
         )
     return lifted
+
+
+def check_lift_within_org(
+    lifted: BudgetBalance, balances: Iterable[BudgetBalance], org_id: str
+) -> None:
+    """Refuse a lift that allows more extra spend than the organization budget has left.
+
+    `lifted` is the budget as the lift would leave it and
+    `balances` are the organization's, each in its current window. The smallest headroom of the
+    organization budgets counts; with none there is no cap, and the organization's own budget is
+    itself exempt (else it could never be lifted). An organization budget in another currency than
+    the lifted budget is `CurrencyMismatchError` (a `ValueError`): amounts of two currencies are
+    never compared or converted. Nothing is reserved.
+    """
+
+    def is_own(b: Budget) -> bool:
+        return b.scope is BudgetScope.ORG and b.scope_id == org_id and b.org_id == org_id
+
+    if is_own(lifted.budget):
+        return
+    own = [b for b in balances if is_own(b.budget)]
+    for b in own:
+        if b.budget.limit.currency != lifted.budget.limit.currency:
+            raise CurrencyMismatchError(
+                f"budget '{lifted.budget.id}' can't be unblocked: it is in "
+                f"{lifted.budget.limit.currency} and the organization budget '{b.budget.id}' is in "
+                f"{b.budget.limit.currency} (different currencies)"
+            )
+    headroom = [b.available for b in own]
+    if headroom and lifted.available > min(headroom):
+        raise ValueError(
+            f"budget '{lifted.budget.id}' can't be unblocked: it would allow {lifted.available} "
+            f"more, above the {min(headroom)} left in the organization budget"
+        )
 
 
 def release(

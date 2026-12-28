@@ -191,8 +191,8 @@ class IdemService:
             return sweep_expired(
                 lambda limit: self.store.purge_idempotency(self.now(), limit=limit)
             )
-        except Exception:
-            _LOG.warning("the idempotency sweep failed", exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may quote stored values
+            _LOG.warning("the idempotency sweep failed: %s", type(exc).__name__)
             return 0
 
     async def sweep_forever(self) -> None:
@@ -294,8 +294,8 @@ class IdemContext:
                 self.responded = self.unsealed = True
                 return response
             raise _unavailable(UNAVAILABLE_RING) from None
-        except StoreError:
-            _LOG.warning("idempotency seal failed", exc_info=True)
+        except StoreError as exc:  # the type only: a message or cause may quote stored values
+            _LOG.warning("idempotency seal failed: %s", type(exc).__name__)
             raise _unavailable(UNAVAILABLE_STORE) from None
         try:
             uow.idempotency_complete(
@@ -310,8 +310,8 @@ class IdemContext:
             )
         except IdempotencyFenced:
             raise _in_progress() from None
-        except StoreError:  # D30: the effect rolls back with the answer
-            _LOG.warning("idempotency complete failed", exc_info=True)
+        except StoreError as exc:  # D30: the effect rolls back with the answer
+            _LOG.warning("idempotency complete failed: %s", type(exc).__name__)
             raise _unavailable(UNAVAILABLE_STORE) from None
         self.responded = True
         return response
@@ -417,11 +417,13 @@ class IdempotencyMiddleware:
             dead = await anyio.to_thread.run_sync(sealer.tombstoned, ring_org)
         except Exception as exc:
             if revoke:
-                _LOG.warning("idempotency: key ring unreadable, revoke runs unkeyed", exc_info=True)
+                _LOG.warning(
+                    "idempotency: key ring unreadable, revoke runs unkeyed: %s", type(exc).__name__
+                )
                 await self.app(scope, receive, send)  # as if no key was sent
                 return
             if not isinstance(exc, SealUnavailable):
-                _LOG.warning("the key ring could not be read", exc_info=True)
+                _LOG.warning("the key ring could not be read: %s", type(exc).__name__)
             raise _unavailable(UNAVAILABLE_RING) from None
         service = self.service
         if dead:
@@ -457,8 +459,8 @@ class IdempotencyMiddleware:
                     ttl=IDEMPOTENCY_TTL,
                 )
             )
-        except Exception:
-            _LOG.warning("idempotency begin failed", exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may quote stored values
+            _LOG.warning("idempotency begin failed: %s", type(exc).__name__)
             raise _unavailable(UNAVAILABLE_STORE) from None
         if isinstance(outcome, Mismatch):
             raise IdemRefusal(
@@ -525,8 +527,8 @@ class IdempotencyMiddleware:
                 await anyio.to_thread.run_sync(
                     self.service.store.idempotency_release, scope, hashed, fence
                 )
-        except Exception:
-            _LOG.warning("idempotency release failed", exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may quote stored values
+            _LOG.warning("idempotency release failed: %s", type(exc).__name__)
 
     def _complete(self, ctx: IdemContext, messages: list[Message]) -> str:
         """Seal and store a captured 2xx of an at-least-once route. Returns "stored";
@@ -570,8 +572,8 @@ class IdempotencyMiddleware:
                 )
         except IdempotencyFenced:
             return "release"
-        except Exception:
-            _LOG.warning("idempotency complete failed", exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may quote stored values
+            _LOG.warning("idempotency complete failed: %s", type(exc).__name__)
             return stage
         return "stored"
 
@@ -589,8 +591,8 @@ class IdempotencyMiddleware:
             )
             with self.service.store.transaction() as uow:
                 uow.append_security_log(entry)
-        except Exception:
-            _LOG.warning("could not write the idempotency security-log row", exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may quote stored values
+            _LOG.warning("could not write the idempotency security-log row: %s", type(exc).__name__)
 
     def _subject(self, scope: Scope, caller: Caller) -> str | None:
         if scope.actor.startswith("human:"):

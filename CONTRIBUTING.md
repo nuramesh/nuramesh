@@ -14,6 +14,7 @@ uv sync --locked --all-extras
 ## Before you send a change
 
 - Say how to reproduce the problem and how you checked that your change fixes it.
+- A change to behaviour must come with tests; a bug fix comes with a test that fails without the fix.
 - Run the checks: `uv run ruff check . --fix && uv run ruff format .` and `uv run mypy` (the web
   app has its own `pnpm` checks under `apps/app`).
 - The public repository ships the tests of the core, config, verifier and telemetry packages in its tests

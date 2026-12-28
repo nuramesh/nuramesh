@@ -23,9 +23,28 @@ A new install has no users. Create the first owner with a one-time setup token (
 
 After the first sign-in, turn on two-step sign-in (MFA) for the owner account: see the two-step sign-in guide.
 
+## Two-step sign-in (MFA) in the app
+
+A signed-in person sets up an authenticator app, makes new recovery codes or turns two-step sign-in off in
+**Settings > Security**. The recovery codes (ten) are shown once, when they are made, and the app does not keep them.
+The server needs its auth key file (`NURAMESH_AUTH_KEY_FILE`) for this: without it the page says "Not set up on this
+server. Ask the operator." and, for a person who has not set it up, shows no buttons.
+
 ## The runner
 
 Runs started from the app or the API execute on the built-in light engine, the `runner` service. It is the intended default for a small team's server. Its limits: one runner per database (never scale it), no automatic failover (a standby takes over only after the 60 s lease), and nothing runs while the server is down. `GET /v1/health` names the engine. Temporal is an opt-in profile for evaluation only. The runner uses the fake model until the sandbox work lands, so use synthetic data only.
+
+## Record the budgets before the first run
+
+The server does not record the budgets in `nuramesh.yaml`, and until they are recorded every run start is refused with
+`run_budget_missing`. After the stack is up, run `nuramesh try /data/team --fake` once:
+
+```bash
+docker compose -f deploy/compose/compose.yml exec api nuramesh-env nuramesh try /data/team --fake --approve-as human:you --run-id budgets-1
+```
+
+The budgets are recorded before the run starts, so they stay even if a test gate of this run cannot run in the
+container.
 
 ## Sandbox image and a rootless container engine
 

@@ -7,7 +7,7 @@ does not pin, or with a rule or class that differs from it (R1.20c). It is **dat
 from the specs**, never computed from the other two tables: the permission letter from the platform
 architecture notes and the class from the organization-scope rules.
 
-Permission letters: P public, R read, U run, D decide, V reveal, A admin.
+Permission letters: P public, R read, U run, D decide, V reveal, A admin, G govern.
 """
 
 from typing import Final
@@ -111,7 +111,7 @@ MATRIX: Final[dict[tuple[str, str], tuple[str, str]]] = {
     ("GET", "/v1/content/{org_id}/{content_hash}"): ("V", "server"),
     ("GET", "/v1/budgets"): ("R", "list"),
     ("GET", "/v1/budgets/{budget_id}"): ("R", "budget"),
-    ("POST", "/v1/budgets/{budget_id}/unblock"): ("D", "budget"),
+    ("POST", "/v1/budgets/{budget_id}/unblock"): ("G", "budget"),
     ("GET", "/v1/agents/{agent_id}/eligibility"): ("R", "server"),
     ("GET", "/v1/verifiers/{agent_id}/calibration"): ("R", "server"),
     ("POST", "/v1/agents/{agent_id}/credentials"): ("A", "agent"),

@@ -74,10 +74,8 @@ const DECISION_STYLE: Record<string, string> = {
 const MODEL_SUGGESTIONS = [
   "anthropic/claude-sonnet-5-5",
   "anthropic/claude-opus-5-5",
-  "anthropic/claude-haiku-5-5",
-  "openai/gpt-4.1-mini",
-  "google/gemini-2.5-pro",
-  "meta/llama-3.1-70b",
+  "openai/gpt-6-luna",
+  "google/gemini-3.8-flash",
 ];
 
 const iconButton =

@@ -13,6 +13,7 @@
   tamper evidence needs heads kept outside the database.
 """
 
+import functools
 import json
 import logging
 import secrets
@@ -79,14 +80,17 @@ from nuramesh.core.projection import ALL_KINDS, RUN_STARTED, projection_key
 from nuramesh.core.tasks import Task
 from nuramesh.stores.base import (
     AlreadyExistsError,
+    BadPayloadError,
     BadTimeError,
     Clock,
     ConcurrencyError,
     ContentSubjectRow,
+    EntryFilter,
     ExtensionRecord,
     NestedTransactionError,
     NotFoundError,
     ProjectionStreams,
+    SchemaOutOfDate,
     Store,
     StoreBusyError,
     StoredApproval,
@@ -102,6 +106,7 @@ from nuramesh.stores.base import (
     clamped_expiry,
     derive_subjects,
     due_anchor_day,
+    entry_query,
     hash_org_pattern,
     keyed_ids_of,
     merged_expiry,
@@ -1101,6 +1106,10 @@ def _event_from_row(row: sqlite3.Row, *, key_only: bool = False) -> LedgerEvent:
             {"amount": Decimal(row["cost_amount"]), "currency": row["cost_currency"]}
         )
     try:
+        payload = json.loads(row["payload"])
+    except ValueError:  # JSONDecodeError: the damaged text is never put in the error
+        raise BadPayloadError(row["stream"], row["seq"]) from None
+    try:
         return LedgerEvent.model_validate(
             {
                 "stream": row["stream"],
@@ -1114,7 +1123,7 @@ def _event_from_row(row: sqlite3.Row, *, key_only: bool = False) -> LedgerEvent:
                 ),
                 "run_id": row["run_id"],
                 "task_id": row["task_id"],
-                "payload": json.loads(row["payload"]),
+                "payload": payload,
                 "cost": cost,
                 "cost_basis": row["cost_basis"],
                 "prev_hash": row["prev_hash"],
@@ -3513,6 +3522,57 @@ def _wrap(exc: sqlite3.Error) -> StoreError:
     return StoreError(f"{type(exc).__name__}: {exc}")
 
 
+def _squash(sql: str | None) -> str:
+    return " ".join((sql or "").split())
+
+
+@functools.cache
+def _expected_guard_sql() -> dict[str, str]:
+    """Every trigger a new store gets (ledger_events, stream_heads, store_identity and
+    key_tombstones guards, including those later migrations add or rebuild), read from a
+    throwaway in-memory store, so the expected set can never drift from the schema."""
+    fresh = SqliteStore(":memory:")
+    try:
+        rows = fresh._query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+        return {row["name"]: _squash(row["sql"]) for row in rows}
+    finally:
+        fresh.close()
+
+
+def guards_missing_in_file(path: str | Path) -> list[str]:
+    """Names of the append-only triggers that are missing or changed in the SQLite file at
+    `path`. Uses its own strictly read-only connection (`mode=ro`, `query_only`) that never
+    migrates, switches the journal mode or writes, so nothing can re-create a missing trigger
+    before the check. Raises `StoreError` when the file cannot be read or its schema is older than
+    this version (a migration would add triggers, so "missing" would be a false alarm)."""
+    expected = _expected_guard_sql()
+    try:
+        con = sqlite3.connect(f"{Path(path).absolute().as_uri()}?mode=ro", uri=True, timeout=10)
+        try:
+            con.execute("PRAGMA query_only = ON")
+            has_version = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+            ).fetchone()
+            version = (
+                int(con.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] or 0)
+                if has_version
+                else 0
+            )
+            if version < len(MIGRATIONS):
+                raise SchemaOutOfDate("the database needs a migration; guards not checked")
+            found = {
+                name: _squash(sql)
+                for name, sql in con.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+                )
+            }
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        raise _wrap(exc) from exc
+    return sorted(n for n, sql in expected.items() if found.get(n) != sql)
+
+
 class SqliteStore(Store):
     """State and ledger in one SQLite file (or `":memory:"` for tests).
 
@@ -3789,6 +3849,24 @@ class SqliteStore(Store):
             (stream, after_seq, -1 if limit is None else limit),
         )
         return iter([_event_from_row(row) for row in rows])
+
+    def read_entries(
+        self, stream: str, wanted: EntryFilter, *, after_seq: int = 0, limit: int
+    ) -> list[LedgerEvent]:
+        check_limit(limit)
+        where, params = entry_query(wanted, "?", "")
+        rows = self._query(
+            f"SELECT {_EVENT_COLUMNS} FROM ledger_events WHERE stream = ? AND seq > ? "
+            f"AND {where} ORDER BY seq LIMIT ?",
+            (stream, after_seq, *params, limit),
+        )
+        return [_event_from_row(row) for row in rows]
+
+    def check_stream_times(self, stream: str) -> None:
+        if self._query(
+            f"SELECT 1 FROM ledger_events WHERE stream = ? AND {_BAD_AT} LIMIT 1", (stream,)
+        ):
+            raise BadTimeError(stream, None)
 
     def read_stream_positioned(
         self, stream: str, *, after_seq: int = 0, limit: int | None = None

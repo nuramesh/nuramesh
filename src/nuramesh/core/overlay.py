@@ -24,6 +24,7 @@ from nuramesh.core.policy import (
     command_matches,
     evaluate,
     glob_match,
+    token_matches,
 )
 
 REASON_PREFIX = "earned autonomy"
@@ -62,6 +63,9 @@ def _strict_allow(rule: PolicyRule, action: Action) -> bool:
     if action.kind is ActionKind.NETWORK:
         # an ask rule on a host covers every port, an allow rule does not widen: plain glob
         return glob_match(rule.target, action.target or "", ActionKind.NETWORK)
+    if action.kind in (ActionKind.USE_TOOL, ActionKind.EXTERNAL_MESSAGE):
+        # #2028, #2029: the strict allow matching (one token), never the wide refusal matching
+        return token_matches(rule.target, action.target or "", action.kind, Decision.ALLOW)
     return rule.matches(action)  # for the other kinds the allow matching is the ask matching
 
 

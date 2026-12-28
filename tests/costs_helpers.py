@@ -128,6 +128,7 @@ class Writer:
         price: Mapping[str, Any] | None = None,
         usage: Mapping[str, Any] | None = None,
         endpoint_id: str | None = None,
+        reservation: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "agent": agent,
@@ -135,6 +136,8 @@ class Writer:
             "model": model,
             "outcome": outcome,
         }
+        if reservation is not None:
+            payload["reservation"] = reservation
         if usage is not None:
             payload["usage"] = dict(usage)
         if endpoint_id is not None:

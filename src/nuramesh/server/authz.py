@@ -168,7 +168,7 @@ ROUTE_RULES: dict[tuple[str, str], Rule] = {
     ("GET", "/v1/content/{org_id}/{content_hash}"): Permission.REVEAL,
     ("GET", "/v1/budgets"): Permission.READ,
     ("GET", "/v1/budgets/{budget_id}"): Permission.READ,
-    ("POST", "/v1/budgets/{budget_id}/unblock"): Permission.DECIDE,
+    ("POST", "/v1/budgets/{budget_id}/unblock"): Permission.GOVERN,
     ("GET", "/v1/agents/{agent_id}/eligibility"): Permission.READ,
     ("GET", "/v1/verifiers/{agent_id}/calibration"): Permission.READ,
     # agent credentials (E2): an owner in a human session, never an agent or a token
@@ -549,7 +549,8 @@ class Authorizer:
         """Authentication off (loopback only): reads open, actions only through `dev_human`."""
         if rule == PUBLIC or rule is Permission.READ:
             return Caller("anonymous", org_id=self._scope_org)
-        if isinstance(rule, Permission) and rule is not Permission.ADMIN and self.dev_human:
+        never = (Permission.ADMIN, Permission.GOVERN)
+        if isinstance(rule, Permission) and rule not in never and self.dev_human:
             return Caller(
                 "dev", actor=self.dev_human, permissions=frozenset({rule}), org_id=self._scope_org
             )

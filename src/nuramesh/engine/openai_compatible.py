@@ -17,8 +17,10 @@ Rules this module keeps (section numbers are the spec's):
   this module can turn them off.
 - 7: a served answer with missing or invalid usage returns `usage=None`: the cost is unknown and
   the reservation is charged (never zero).
-- 8: only a failure that certainly processed nothing is retried (429, 503 with a valid
-  `Retry-After`, connection refused before a byte was sent); every attempt is recorded.
+- 8: only a failure that certainly processed nothing is retried (a transient 429, 503 with a
+  valid `Retry-After`, connection refused before a byte was sent); every attempt is recorded
+  (status and, for a 429, a short `error.code`; never a message). Only the body of a 429 is read,
+  capped, and only `error.code` and `error.type` are taken from it.
 - 10: a remote endpoint takes only `global` processing (`core.endpoints.residency_problem`).
 """
 
@@ -66,7 +68,7 @@ MAX_BINDING_BYTES = 16_384
 MAX_NONSTREAMING_OUTPUT_TOKENS = 16000
 MAX_ATTEMPTS = 3
 MAX_RETRY_AFTER = 30
-DEFAULT_TIMEOUT = 300.0
+DEFAULT_TIMEOUT = min(300.0, call_signal.ADAPTER_TOTAL_SECONDS)  # never beyond the total deadline
 PROBE_TIMEOUT = 10.0
 MAX_PATH_CHARS = 200
 
@@ -434,10 +436,16 @@ def _pick(headers: Any) -> dict[str, str]:
     return {"retry-after": value} if isinstance(value, str) else {}
 
 
+ERROR_BODY_BYTES = 4096
+"""The most of a 429 answer's body that is read (only `error.code` and `error.type` are used)."""
+
+
 def default_post(
     url: str, headers: dict[str, str], body: bytes, timeout: float
 ) -> tuple[int, bytes, Mapping[str, str]]:
-    """One POST through `opener`. The body of an error answer is never read."""
+    """One POST through `opener`. The body of an error answer is not read, except that of a 429:
+    at most `ERROR_BODY_BYTES` of it, so `_error_ids` can tell a billing 429 from a transient one
+    (only `error.code` and `error.type` are ever taken from it, never the message)."""
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")  # noqa: S310
     caught: urllib.error.HTTPError | None = None
     try:
@@ -447,8 +455,14 @@ def default_post(
         caught = error
     assert caught is not None
     kept = _pick(caught.headers)
+    text = b""
+    if caught.code == 429:
+        try:
+            text = caught.read(ERROR_BODY_BYTES)
+        except Exception:  # a body that cannot be read counts as no body
+            text = b""
     caught.close()
-    return caught.code, b"", kept
+    return caught.code, text, kept
 
 
 def default_get(url: str, headers: dict[str, str], timeout: float) -> tuple[int, Mapping[str, str]]:
@@ -542,6 +556,13 @@ def parse_answer(payload: bytes) -> ModelResponse:
     return ModelResponse(text=text, usage=usage_of(data), finish_reason=finish)  # type: ignore[arg-type]
 
 
+def _retry_seconds(retry_after: str | None) -> float | None:
+    """A valid whole-number `Retry-After`, clamped to `MAX_RETRY_AFTER` (never a long wait)."""
+    if retry_after is None or not _WHOLE_NUMBER.fullmatch(retry_after):
+        return None
+    return float(min(int(retry_after), MAX_RETRY_AFTER))
+
+
 def backoff(retry_after: str | None, attempt: int, *, status: int) -> float | None:
     """Seconds to wait after attempt `attempt` (8.1), or None when the answer says not to retry."""
     if retry_after is not None and _WHOLE_NUMBER.fullmatch(retry_after):
@@ -556,6 +577,69 @@ def backoff(retry_after: str | None, attempt: int, *, status: int) -> float | No
 
 
 # ---------------------------------------------------------------- the provider
+
+
+_OPENAI_HOST = "api.openai.com"
+_AZURE_OPENAI_SUFFIXES = (
+    ".openai.azure.com",
+    ".cognitiveservices.azure.com",
+    ".services.ai.azure.com",
+)
+_FIELD = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+_RETRY_429 = frozenset({"rate_limit_error", "rate_limit_exceeded", "slow_down"})
+"""The only 429 error.type or error.code values that are transient: all others are not retried
+(credit, spend and usage limits never clear by waiting), per OpenAI's error-code guide."""
+
+
+def _token_cap_field(endpoint: str) -> str:
+    """The output-cap field name, keyed on the base-URL host (never on the endpoint id):
+    `max_completion_tokens` for api.openai.com and the Azure OpenAI hosts (*.openai.azure.com,
+    *.cognitiveservices.azure.com, *.services.ai.azure.com; a trailing dot is ignored), else
+    `max_tokens`."""
+    try:
+        host = (urlsplit(endpoint).hostname or "").lower().removesuffix(".")
+    except ValueError:
+        return "max_tokens"
+    if host == _OPENAI_HOST or any(
+        host.endswith(suffix) and host != suffix[1:] for suffix in _AZURE_OPENAI_SUFFIXES
+    ):
+        return "max_completion_tokens"
+    return "max_tokens"
+
+
+_UNUSABLE = "unusable"
+"""Stands for an error code or type that is present but not a short identifier: never recorded,
+and never retried (it is a coded answer whose code is unknown)."""
+
+
+def _short(value: object) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) and _FIELD.fullmatch(value) else _UNUSABLE
+
+
+def _error_ids(code: int, payload: bytes) -> tuple[str | None, str | None]:
+    """The provider `error.code` and `error.type` of a 429, each only if a short plain identifier
+    (never the message)."""
+    if code != 429:
+        return None, None
+    try:
+        error = json.loads(payload).get("error")
+    except (ValueError, UnicodeError, AttributeError, RecursionError):
+        return None, None
+    if not isinstance(error, dict):
+        return None, None
+    return _short(error.get("code")), _short(error.get("type"))
+
+
+def _retry_429(code: str | None, kind: str | None, retry_after: str | None) -> bool:
+    """Retry a 429 only for a transient error, or when it names no code but sends Retry-After.
+    A code decides alone; the type counts only when there is no code."""
+    if code is not None:
+        return code in _RETRY_429
+    if kind is not None:
+        return kind in _RETRY_429
+    return retry_after is not None
 
 
 def _bearer(credential: object) -> str | None:
@@ -585,6 +669,8 @@ class OpenAICompatibleProvider:
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = DEFAULT_TIMEOUT,
         credential: CredentialGetter | None = None,
+        total_seconds: float = call_signal.ADAPTER_TOTAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         problem = connection_problem(OPENAI_COMPATIBLE, endpoint, auth, key, endpoint_id)
         if problem is not None:
@@ -600,6 +686,8 @@ class OpenAICompatibleProvider:
         self._post = post
         self._sleep = sleep
         self._timeout = timeout
+        self._total = total_seconds
+        self._clock = clock
         self._credential = credential
         self.processing = processing
         self.data_class = data_class
@@ -608,7 +696,8 @@ class OpenAICompatibleProvider:
     @property
     def attempts(self) -> list[dict[str, Any]]:
         """The attempts of the last call made on this thread: `{"n", "outcome"}` (a status,
-        `refused` or `unreachable`); never a header, body or URL (8.2). The adapter is cached and
+        `refused` or `unreachable`) plus `"code"` for a 429 whose provider error code is a short
+        identifier; never the error message, a header, body or URL (8.2). The adapter is cached and
         shared by the run engine's worker threads, so the list belongs to the calling thread and
         one call can never see the attempts of another."""
         found: list[dict[str, Any]] | None = getattr(self._local, "attempts", None)
@@ -622,8 +711,22 @@ class OpenAICompatibleProvider:
     def complete(self, request: ModelRequest) -> ModelResponse:
         failed = self._run(request)
         if isinstance(failed, str):
-            raise ProviderError(failed)
+            kind, status, wait = self._failure()
+            raise ProviderError(failed, kind=kind, http_status=status, retry_after=wait)
         return failed
+
+    def _failure(self) -> tuple[str, int | None, float | None]:
+        """What the last failed call learned (gateway R-34): kept on the thread, then carried in
+        the exception itself so a `CallControl` thread hop does not lose it. Nothing was sent
+        unless an attempt says so."""
+        found: tuple[str, int | None, float | None] | None = getattr(self._local, "failure", None)
+        return found if found is not None else ("not_sent", None, None)
+
+    def _fail(self, kind: str, status: int | None = None, wait: float | None = None) -> None:
+        current = getattr(self._local, "failure", None)
+        if current is not None and current[0] == "unclear" and kind in ("refused", "not_sent"):
+            kind = "unclear"  # sticky: one unclear sent attempt makes the whole call unclear
+        self._local.failure = (kind, status, wait)
 
     def _headers(self) -> dict[str, str] | str:
         headers = {
@@ -653,6 +756,7 @@ class OpenAICompatibleProvider:
 
     def _run(self, request: ModelRequest) -> ModelResponse | str:
         self._local.attempts = []
+        self._local.failure = None
         problem = hosted_problem()
         if problem is not None:
             return problem
@@ -664,7 +768,7 @@ class OpenAICompatibleProvider:
         body = {
             "model": request.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "max_tokens": request.max_output_tokens,
+            _token_cap_field(self.endpoint): request.max_output_tokens,
             "stream": False,
         }
         encoded = b""
@@ -687,6 +791,7 @@ class OpenAICompatibleProvider:
 
     def _attempt_loop(self, headers: dict[str, str], encoded: bytes) -> ModelResponse | str:
         url = request_url(self.endpoint)
+        budget = call_signal.TimeBudget(self._total, self._clock)  # T-37: all attempts and waits
         for attempt in range(1, MAX_ATTEMPTS + 1):
             reply: Any = None
             outcome: str | None = None
@@ -694,7 +799,7 @@ class OpenAICompatibleProvider:
             try:
                 if self._post is not default_post:
                     call_signal.mark_sent()  # injected transport: sent from here (R20.8)
-                reply = self._post(url, headers, encoded, self._timeout)
+                reply = self._post(url, headers, encoded, budget.timeout(self._timeout))
             except (ValueError, UnicodeError):
                 outcome = "unreachable"
             except (ssl.SSLError, socket.gaierror, TimeoutError):
@@ -702,23 +807,48 @@ class OpenAICompatibleProvider:
             except Exception as error:
                 if _private_refusal(error):
                     self.attempts.append({"n": attempt, "outcome": "private_network"})
+                    self._fail("not_sent")
                     return R_PRIVATE  # a setting, not a fault: never retried
                 outcome = "refused" if _refused_before_sending(error) else "unreachable"
                 refused = outcome == "refused"
             if outcome is not None:
                 self.attempts.append({"n": attempt, "outcome": outcome})
-                if refused and attempt < MAX_ATTEMPTS and self._slept(float(2 ** (attempt - 1))):
+                self._fail("not_sent" if refused else "unclear")
+                pause = float(2 ** (attempt - 1))
+                if (
+                    refused
+                    and attempt < MAX_ATTEMPTS
+                    and budget.allows_retry(pause)
+                    and self._slept(pause)
+                ):
                     continue  # nothing was sent: wait 1 s, then 2 s (8.1) and try again
                 return R_UNREACHABLE
             code, payload, reply_headers = reply
-            self.attempts.append({"n": attempt, "outcome": code})
+            error_code, error_type = _error_ids(code, payload)
+            self.attempts.append(
+                {
+                    "n": attempt,
+                    "outcome": code,
+                    **({"code": error_code} if error_code and error_code != _UNUSABLE else {}),
+                }
+            )
             if code == 200:
-                return self._parse(payload)
+                parsed = self._parse(payload)
+                if isinstance(parsed, str):
+                    self._fail("unclear", 200)  # served, but the answer is unreadable
+                return parsed
+            after = reply_headers.get("retry-after")
+            self._fail(
+                "refused" if call_signal.refused_status(code) else "unclear",
+                code,
+                _retry_seconds(after),
+            )
             if 300 <= code < 400:
                 return R_REDIRECT
-            if code in (429, 503) and attempt < MAX_ATTEMPTS:
-                wait = backoff(reply_headers.get("retry-after"), attempt, status=code)
-                if wait is not None and self._slept(wait):
+            transient = code == 503 or (code == 429 and _retry_429(error_code, error_type, after))
+            if code in (429, 503) and attempt < MAX_ATTEMPTS and transient:
+                wait = backoff(after, attempt, status=code)
+                if wait is not None and budget.allows_retry(wait) and self._slept(wait):
                     continue
             return self._status_text(code)
         return R_UNREACHABLE  # pragma: no cover

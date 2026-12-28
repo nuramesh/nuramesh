@@ -103,8 +103,9 @@ from nuramesh.stores import (
     SqliteStore,
     Store,
     StoreError,
+    guards_missing_in_file,
 )
-from nuramesh.stores.base import StoreBusyError
+from nuramesh.stores.base import SchemaOutOfDate, StoreBusyError
 from nuramesh.team import (
     ShippedListInvalid,
     TeamEnv,
@@ -1232,20 +1233,11 @@ def cmd_stop(args: argparse.Namespace) -> int:
         team_settings = team_config.content
     except (TeamError, ConfigError, ConfigValidationError):
         pass  # a folder without a readable organization can still stop a run
-    if team_org is not None and not isinstance(run_org, str):
-        print(
-            f"run '{args.run_id}' has no recorded organization, so it is not this team's "
-            f"('{team_org}'); nothing was changed",
-            file=sys.stderr,
-        )
-        return REFUSED
-    if isinstance(run_org, str) and team_org is not None and run_org != team_org:
-        print(
-            f"run '{args.run_id}' belongs to organization '{run_org}', not this team's "
-            f"'{team_org}'; nothing was changed",
-            file=sys.stderr,
-        )
-        return REFUSED
+    if team_org is not None and (not isinstance(run_org, str) or run_org != team_org):
+        # another organization's run, and a run with no recorded organization, are answered
+        # exactly like a run that does not exist: no org name, no sign that the run is there
+        print(f"no run '{args.run_id}' in this store", file=sys.stderr)
+        return USAGE
     org_id = run_org if isinstance(run_org, str) else team_org
     content = None
     if args.reason:
@@ -1555,9 +1547,13 @@ def cmd_verify_ledger(args: argparse.Namespace) -> int:
     """Check every stream's chain. Without `--expected-head` this finds accidental damage and
     edits inside the chain, not deletion of the newest events or of a whole stream: a chain can
     only be proved against a head kept somewhere else (`--expected-head stream=<hash>`)."""
-    store = _open_cli_store(Path(args.team).resolve(), args.store, create=False)
+    team_root = Path(args.team).resolve()
+    guards, recheck = _guard_check_before_open(team_root, args.store)  # before any migration
+    store = _open_cli_store(team_root, args.store, create=False)
     if store is None:
         return USAGE
+    if recheck is not None:  # the file needed a migration: check again now it is done
+        guards = _guard_check_after_open(recheck)
     expected: dict[str, str] = {}
     for item in args.expected_head or []:
         stream, _, digest = item.partition("=")
@@ -1574,15 +1570,24 @@ def cmd_verify_ledger(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return NOT_DONE
+    damaged: set[str] = set()
     for stream in streams:
         check = store.verify_stream(stream, expected_head=expected.get(stream))
         head = store.head(stream)
-        state = "ok" if check.ok else f"BROKEN at seq {check.at_seq}: {check.problem}"
+        state = "ok"
+        if not check.ok:
+            why = f" ({check.detail})" if check.detail else ""
+            state = f"BROKEN at seq {check.at_seq}: {check.problem}{why}"
         print(f"{stream}: {check.checked} events, head {head.hash[:16] if head else '-'}… {state}")
         broken += 0 if check.ok else 1
-    legacy, no_org = _scan_plain_hashes(store, streams)
+        if not check.ok:
+            damaged.add(stream)
+    # a stream that failed verification is not read again: its damaged row would raise here
+    legacy, no_org = _scan_plain_hashes(store, [s for s in streams if s not in damaged])
     strict = bool(getattr(args, "require_keyed_hashes", False))
     hashes_bad = strict and bool(legacy or no_org)
+    guards_bad = _print_guard_report(guards)
+    hashes_bad = hashes_bad or guards_bad
     if args.anchors:
         anchor_bad = _check_anchors(store, args)
         if anchor_bad < 0:  # couldn't check the anchors at all
@@ -1595,6 +1600,52 @@ def cmd_verify_ledger(args: argparse.Namespace) -> int:
     print(f"{len(streams)} streams, {broken} broken")
     _print_hash_report(legacy, no_org, strict)
     return OK if broken == 0 and not hashes_bad else NOT_DONE
+
+
+def _guard_check_before_open(
+    root: Path, override: str | None
+) -> tuple[list[str] | None, Path | None]:
+    """The append-only triggers missing from the team's SQLite file, checked on a strictly
+    read-only connection BEFORE the store is opened (opening can switch the journal mode and run
+    migrations, which would re-create a missing trigger and hide the problem). The first value is
+    None when the check does not apply (PostgreSQL, no file) or could not be done. The second is
+    the file to check again after the open, when only a pending migration stopped the check. A
+    read error is a failure (`(could not be checked)`), never a pass."""
+    if database_url():
+        return None, None  # the PostgreSQL guards are not checked by this command
+    path = Path(override) if override else state_path(root, "runs.db")
+    if not path.is_file():
+        return None, None
+    try:
+        return guards_missing_in_file(path), None
+    except SchemaOutOfDate:
+        return None, path  # an older schema: the open migrates it, then the check runs again
+    except StoreError as exc:
+        print(f"guards not checked: {exc}")
+        return ["(could not be checked)"], None  # fail closed, as after the open
+
+
+def _guard_check_after_open(path: Path) -> list[str]:
+    """The same read-only check once the migration is done. A check that still cannot run is
+    reported as a missing guard, never as success (fail closed)."""
+    try:
+        return guards_missing_in_file(path)
+    except StoreError as exc:
+        print(f"guards not checked: {exc}")
+        return ["(could not be checked)"]
+
+
+def _print_guard_report(missing: list[str] | None) -> bool:
+    """Say which append-only guards (SQLite triggers) are missing or changed; True when some are.
+    Nothing is repaired or written."""
+    if not missing:
+        return False
+    print(
+        "GUARDS MISSING: append-only triggers not found or changed: "
+        + ", ".join(missing)
+        + " (this store would accept edits and deletes; restore it from a backup)"
+    )
+    return True
 
 
 def _scan_plain_hashes(
@@ -2030,20 +2081,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     quoted = shlex.quote(str(target))
     print(f"  nuramesh validate {shlex.quote(str(target) + '/nuramesh.yaml')}")
     base = f"nuramesh try {quoted} --fake --approve-as human:you"
-    if args.template != "dev-team":  # the only template whose test gate needs a sandbox
-        print(f"  {base} --run-id first-run")
-        print("    (no Podman/Docker/Colima: add --allow-unsandboxed, see the sandbox guide)")
-    else:
-        from nuramesh import cli_doctor
+    from nuramesh import cli_doctor
 
-        if cli_doctor.container_runtime() is None:
-            print(f"  {base} --allow-unsandboxed --run-id first-run")
-            print("    (no container runtime (Podman or Docker) answered here, so the tests run on")
-            print("    this machine without isolation: --allow-unsandboxed prints a warning and")
-            print("    records it in the ledger; it is never a default. Start Podman or Docker to")
-            print("    leave it out.)")
-        else:
-            print(f"  {base} --run-id first-run")
+    if cli_doctor.container_runtime() is None:
+        print(f"  {base} --allow-unsandboxed --run-id first-run")
+        print(
+            "    No container sandbox found; the sample's tests will run directly on this machine."
+        )
+    else:
+        print(f"  {base} --run-id first-run")
     print(f"  nuramesh serve {quoted}")
     return OK
 
@@ -3227,8 +3273,8 @@ def _serve(args: argparse.Namespace, opened: list[Any]) -> int:
             announce_app(args.port)
     elif args.open:
         print(
-            "--open: this install has no web app (it comes with the released wheel); "
-            "serving the API only",
+            "--open: this install has no web app (the PyPI package has none; run it from a source "
+            "checkout or the container); serving the API only",
             file=sys.stderr,
         )
     try:
@@ -4104,8 +4150,8 @@ def parser(plugins: PluginContext | None = None) -> argparse.ArgumentParser:
     sv.add_argument(
         "--open",
         action="store_true",
-        help="open the web app in the browser once the server listens (needs the web app "
-        "that comes with the released wheel)",
+        help="open the web app in the browser once the server listens (needs a build with the web "
+        "app: the PyPI package has none; use a source checkout or the container)",
     )
     sv.add_argument(
         "--no-app",

@@ -2,7 +2,8 @@
 
 - `detect_runtime` finds a working container runtime: **Podman first, then Docker** (Docker Engine
   on Linux, or the `docker` CLI of Colima on a Mac). Docker Desktop works but isn't required or
-  recommended. A runtime counts only if `<runtime> info` answers.
+  recommended. A runtime counts only if `<runtime> info` answers AND a tiny trial container with the
+  product's hardening flags runs (`runtime_report`, cached per process).
 - `OciSandbox` copies the workspace into a fresh directory under `~/.nuramesh/sandbox/` (the home
   folder is shared with the Podman and Colima VMs by default on a Mac), runs the request in a
   container with the hardened flags of `core.sandbox.oci_run_args` (bind-mounted with `--mount`,
@@ -141,16 +142,126 @@ def _cli(
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
+PODMAN_HINT = (
+    "rootless podman needs a login session with XDG_RUNTIME_DIR=/run/user/<uid> and "
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus set (on a server also "
+    '`loginctl enable-linger <user>`), or cgroup_manager="cgroupfs" in '
+    "~/.config/containers/containers.conf"
+)
+TRIAL_IMAGES = 3  # local image IDs tried per runtime before it counts as failed
+TRIAL_TIMEOUT = 60  # seconds for the hardened trial container of one runtime
+_TRIAL_DIGEST = "sha256:" + "0" * 64  # placeholder that satisfies the Image pattern; replaced
+# Per process only, never expires: a long-running server keeps its first answer (including "no
+# runtime") until it restarts; `nuramesh doctor` is a fresh process and always probes again.
+_NO_TRIAL = " (used without a trial if none is proven)"
+_detect_cache: dict[tuple[str, ...], tuple[str | None, tuple[str, ...]]] = {}
+
+
+def _trial_args(path: str, image_id: str, workspace_copy: str, name: str) -> list[str]:
+    """The trial's argument list: the product's own hardened flags (`oci_run_args`), a local image
+    ID in place of the pinned digest, and `true` as the program."""
+    runtime = os.path.basename(path)
+    request = SandboxRequest(image=f"trial@{_TRIAL_DIGEST}", command=("true",))
+    args = oci_run_args(
+        path,
+        request,
+        workspace_copy=workspace_copy,
+        name=name,
+        podman=runtime.startswith("podman"),
+        keep_id=runtime.startswith("podman") and os.geteuid() != 0,
+    )
+    args[args.index(request.image)] = image_id
+    return args
+
+
+def _probe_runtime(path: str, timeout: float) -> tuple[str, str]:
+    """`("proven", "")`, `("unproven", reason)` (info answers, no local image to try) or
+    `("failed", reason)`. Never pulls an image; reasons name the runtime and the step only."""
+    name = os.path.basename(path)
+    done = _cli([path, "info"], timeout)
+    if done is None or done.returncode != 0:
+        return "failed", f"{name}: `info` failed"
+    # Never dangling images: they are listed by `images` but cannot start a container.
+    listed = _cli([path, "images", "--filter", "dangling=false", "--format", "{{.ID}}"], timeout)
+    ids = [] if listed is None or listed.returncode != 0 else listed.stdout.decode().split()
+    if not ids:
+        return (
+            "unproven",
+            f"{name}: no local image to run a hardened trial with{_NO_TRIAL}",
+        )
+    # Under the sandbox root like real runs: a Podman or Colima VM shares only the home folder.
+    scratch = tempfile.mkdtemp(prefix="trial-", dir=_sandbox_root())
+    trial: subprocess.CompletedProcess[bytes] | None = None
+    codes: list[int] = []
+    try:
+        os.chmod(scratch, 0o755)
+        for image_id in ids[:TRIAL_IMAGES]:
+            container = f"nuramesh-trial-{uuid.uuid4().hex[:12]}"
+            try:
+                trial = _cli(
+                    _trial_args(path, image_id, scratch, container), min(timeout, TRIAL_TIMEOUT)
+                )
+            finally:
+                # A timeout kills only the CLI client: the container may still run. Always remove
+                # it, with the same runtime binary (a no-op when `--rm` already did).
+                _cli([path, "rm", "-f", container], timeout)
+            if trial is None or trial.returncode == 0:
+                break  # a hang, or a proven start
+            codes.append(
+                trial.returncode
+            )  # this image may be dangling or lack `true`: try the next
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if trial is None:
+        return "failed", f"{name}: hardened trial container timed out or could not run"
+    if trial.returncode != 0:
+        if all(c == 127 for c in codes):  # `true` missing from every image: nothing was disproved
+            return (
+                "unproven",
+                f"{name}: no local image has a `true` program for a hardened trial{_NO_TRIAL}",
+            )
+        why = f"{name}: hardened trial container failed (exit {codes[-1]})"
+        if name.startswith("podman"):
+            why += f"; {PODMAN_HINT}"
+        return "failed", why
+    return "proven", ""
+
+
+def runtime_report(
+    candidates: tuple[str, ...] = RUNTIMES, timeout: float = 15
+) -> tuple[str | None, tuple[str, ...]]:
+    """`(path or None, one-line reasons for runtimes that were skipped)`, cached per process.
+
+    A runtime is chosen only after a tiny trial container with the product's hardening flags ran
+    (`info` alone is not trusted: a rootless Podman without a user session answers `info` and
+    cannot start a container). A runtime with no local image to try is used only when no runtime
+    is proven (the gate pulls its pinned image later; detection never pulls).
+    """
+    found = [p for p in (shutil.which(name) for name in candidates) if p is not None]
+    key = tuple(found)  # the resolved paths: a different PATH is a different question
+    if key in _detect_cache:
+        return _detect_cache[key]
+    reasons: list[str] = []
+    fallback: str | None = None
+    chosen: str | None = None
+    for path in found:
+        status, why = _probe_runtime(path, timeout)
+        if status == "proven":
+            chosen = path
+            break
+        reasons.append(why)
+        if status == "unproven" and fallback is None:
+            fallback = path
+    if chosen is None:
+        chosen = fallback
+    result = (chosen, tuple(reasons))
+    _detect_cache[key] = result
+    return result
+
+
 def detect_runtime(candidates: tuple[str, ...] = RUNTIMES, timeout: float = 15) -> str | None:
-    """The path of the first container runtime that answers `info`, or None."""
-    for name in candidates:
-        path = shutil.which(name)
-        if path is None:
-            continue
-        done = _cli([path, "info"], timeout)
-        if done is not None and done.returncode == 0:
-            return path
-    return None
+    """The path of the first container runtime that runs a hardened trial container, or None."""
+    return runtime_report(candidates, timeout)[0]
 
 
 def _sandbox_root() -> str:
@@ -542,7 +653,8 @@ def open_sandbox(
         return OciSandbox(found)
     if not allow_unsandboxed:
         raise SandboxUnavailable(
-            "no container runtime found (no Podman or Docker answered `info`): install Podman "
+            "no container runtime found (no Podman or Docker ran a hardened trial container; "
+            "`nuramesh doctor` says why): install Podman "
             "(`brew install podman && podman machine init && podman machine start`) or Colima "
             "(`brew install colima docker && colima start`). For a local experiment only, add "
             "--allow-unsandboxed: the commands then run on this machine without isolation, "

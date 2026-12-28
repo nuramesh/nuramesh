@@ -20,6 +20,8 @@ from typing import Final
 
 from starlette.responses import HTMLResponse
 
+from nuramesh.core.auth import MIN_PASSWORD_LENGTH
+
 SETUP_PATH: Final = "/setup"
 REDEEM_PATH: Final = "/v1/auth/setup/redeem"
 
@@ -36,7 +38,9 @@ TEXT_FOREIGN: Final = (
     "This request came from another site, so it was refused. "
     "Open the link that nuramesh serve printed."
 )
-TEXT_CHECK: Final = "Check the email address and the password."
+TEXT_CHECK: Final = (
+    f"Check the email address. The password needs at least {MIN_PASSWORD_LENGTH} characters."
+)
 TEXT_WAIT: Final = "Too many attempts. Wait and try again."
 TEXT_OTHER: Final = "Something went wrong. Nothing was changed."
 TEXT_ASK: Final = "Choose the email address and the password of the first owner."

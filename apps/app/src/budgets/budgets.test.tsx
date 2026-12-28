@@ -43,6 +43,12 @@ describe("Budgets and spend", () => {
     expect(document.body.textContent).not.toMatch(/have no cost/);
   });
 
+  it("offers unblock to the owner only: an approver gets the hint", async () => {
+    renderAt(createFixtureClient({ agentAccess: { role: "approver" } }));
+    expect(await screen.findByText(/Only the signed-in owner can unblock a budget/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Unblock with a reason" })).not.toBeInTheDocument();
+  });
+
   it("requires a reason to unblock, and a new limit above the current one", async () => {
     const user = userEvent.setup();
     renderAt();

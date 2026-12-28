@@ -246,16 +246,18 @@ class BreakerTicker:
         if error is not None:
             if not isinstance(error, Exception):
                 raise error  # cancellation, KeyboardInterrupt: not a failed tick
-            _LOG.warning("could not flush the halt refusals waiting for the ledger", exc_info=error)
+            _LOG.warning(  # the type only: a message or cause may quote stored rows
+                "could not flush the halt refusals waiting for the ledger: %s",
+                type(error).__name__,
+            )
         return None
 
     def _failed(self, failure: EvaluationFailure, result: EvaluationResult | None) -> TickOutcome:
-        _LOG.error(
+        _LOG.error(  # the type only: evaluation reads stored rows, which an error may quote
             "breaker tick failed (phase %s, %s%s)",
             failure.phase,
             failure.error_class,
             f", rule {failure.failing_rule}" if failure.failing_rule else "",
-            exc_info=failure.exception if failure.phase != "timeout" else None,
         )
         self.consecutive_failures += 1
         at = self._clock()
@@ -300,7 +302,10 @@ class BreakerTicker:
         if not finished:
             _LOG.error("the fail-closed halt did not finish in time; retrying on the next tick")
         elif job.error is not None:
-            _LOG.error("the fail-closed halt failed; retrying on the next tick", exc_info=job.error)
+            _LOG.error(  # the type only: the halt write handles ledger rows an error may quote
+                "the fail-closed halt failed; retrying on the next tick: %s",
+                type(job.error).__name__,
+            )
         return True
 
     # -- the loop ----------------------------------------------------------------------------

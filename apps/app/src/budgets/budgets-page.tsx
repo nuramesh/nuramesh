@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { BreakersPanel } from "@/org-safety/breakers-panel";
+import { useCallerRole } from "@/agents/queries";
 import { useCanAct } from "@/org-safety/use-org-safety";
 import { SavingsPanel } from "./savings-panel";
 import { WINDOW_NAME, windowNote } from "./windows";
@@ -46,7 +47,10 @@ function Unit({ children }: { children: React.ReactNode }) {
 function BreachCard({ breach, onDone }: { breach: NonNullable<BudgetSummary["breach"]>; onDone: (text: string) => void }) {
   const api = useApi();
   const queryClient = useQueryClient();
-  const canAct = useCanAct();
+  const signedIn = useCanAct();
+  // only the owner lifts a block (the server refuses everyone else); unknown counts as no
+  const isOwner = useCallerRole().data === "owner";
+  const canAct = signedIn && isOwner;
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [newLimit, setNewLimit] = useState("");
@@ -128,7 +132,7 @@ function BreachCard({ breach, onDone }: { breach: NonNullable<BudgetSummary["bre
           </p>
         </form>
       )}
-      {!canAct && <p className="text-xs text-muted-foreground">Only a signed-in person can unblock a budget.</p>}
+      {!canAct && <p className="text-xs text-muted-foreground">Only the signed-in owner can unblock a budget.</p>}
       <div className="flex flex-wrap gap-2.5">
         {!canAct ? null : open ? (
           <>

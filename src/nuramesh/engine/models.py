@@ -16,7 +16,9 @@
 4. **call** the provider, timing it. If it fails (any exception, including cancellation), the
    reservation is released and `model.called` is recorded with `outcome: error` (the exception's
    class name only; messages can quote content, so the provider's exception is not chained).
-   Nothing is charged. An `Exception` becomes `ModelCallError`; a `BaseException` (cancellation,
+   Nothing is charged. (A call whose request was sent is the exception: an interrupt holds it
+   open and unknown, a failure charges it at the reservation, see `call_model`.)
+   An `Exception` becomes `ModelCallError`; a `BaseException` (cancellation,
    Ctrl-C) is re-raised after the cleanup. If the cleanup itself fails, `ModelCallError` says the
    reservation may still be open and lists what failed.
 5. **settle**: charge the cost computed from the provider's reported tokens. If a used token kind
@@ -57,11 +59,14 @@ from typing import Any
 from nuramesh.core.budgets import CallContext, ReservationStatus, org_key
 from nuramesh.core.content import LedgerHashKind, MarkedLedgerHasher
 from nuramesh.core.ledger import CostBasis, EventType
+from nuramesh.core.log_redaction import redact_text
+from nuramesh.core.model_governance import Block
 from nuramesh.core.models import (
     CacheSupport,
     ModelProvider,
     ModelRequest,
     ModelResponse,
+    ProviderError,
     cache_support_of,
 )
 from nuramesh.core.money import Money
@@ -78,6 +83,7 @@ from nuramesh.core.prices import (
     resolve_price,
     worst_case_cost,
 )
+from nuramesh.engine import call_signal
 from nuramesh.engine.budgets import (
     apply_adjustment,
     output_cap_payload,
@@ -89,7 +95,14 @@ from nuramesh.engine.budgets import (
 from nuramesh.engine.call_signal import CallCancelled, CallControl
 from nuramesh.engine.content import ContentError
 from nuramesh.engine.credentials import CredentialUnavailable
-from nuramesh.engine.governance import GateRef, Governance, Governed, ProviderSource
+from nuramesh.engine.gateway_entries import entry_in_unit, scan_entry
+from nuramesh.engine.governance import (
+    GateRef,
+    Governance,
+    Governed,
+    ModelBlocked,
+    ProviderSource,
+)
 from nuramesh.engine.org_halt import HaltWatch, OrgHalted, RolePaused
 from nuramesh.engine.prompt_cache import decide_cache
 from nuramesh.stores.base import EventDraft, Store, run_stream
@@ -102,12 +115,15 @@ class PolicyDenied(Exception):
 
 
 class ModelCallError(RuntimeError):
-    """The provider failed. The reservation was released and nothing was charged.
+    """The provider failed. The reservation was released and nothing was charged, unless the
+    request was sent (below).
 
     If the cleanup failed too, `cleanup_errors` names what (the reservation may still be open).
 
-    On the durable runner a call that failed after its request was sent is not released: it is
-    settled at the reserved amount as unknown (`charged` is then True; real-models design R20.8).
+    A call that failed after its request was sent is not released: it is settled at the
+    reserved amount as unknown (`charged` is then True; real-models design R20.8), unless the
+    provider says (`ProviderError.kind`) that it refused the request or never sent it: that
+    releases.
     """
 
     def __init__(
@@ -130,9 +146,10 @@ class ModelCallIncomplete(RuntimeError):
     `stage` is `settle` (the reservation is still open and nothing was charged), `record` (the
     budgets are right; only the `model.called` entry is missing), `late` (the reconciler closed
     the reservation first; the late result is recorded and any uncharged cost was added to the
-    budgets' spent, `budget.adjusted`, ND23) or `late_unrecorded` (the same, but writing the late
-    result failed even after retries: the cost is in **neither** the ledger nor the balances, so
-    the caller must treat it as an incident for a human, never as success).
+    budgets' spent, `budget.adjusted`, ND23) or `late_unrecorded` (the same, but no try could
+    write or confirm the late result: the cost may be in **neither** the ledger nor the balances
+    (unknown when a commit's reply was lost), so the caller must treat it as an incident for a
+    human, never as success).
     """
 
     def __init__(
@@ -285,12 +302,20 @@ def call_model(
     """Make one model call through authorization, pricing, budgets and the ledger (see module).
 
     `control` is given by the durable runner only (real-models design R20.8, R27; the CLI path
-    passes none and keeps the rules above). With it: the provider call can be cut by a stop
-    (`CallCancelled`: released when the request was not sent, else settled at the reserved amount
-    as unknown with `model.called` `outcome: cancelled`); and a call that fails after its request
-    was sent is settled at the reserved amount as unknown instead of released (a provider may
-    bill a request it received). A failure before the request was sent, a refused credential and
-    every non-`Exception` (an interrupt, a shutdown) release as before.
+    passes none, binds its own call signal and follows the same sent rules). With it the
+    provider call can be cut by a stop (`CallCancelled`: released when the request was not sent,
+    else settled at the reserved amount as unknown with `model.called` `outcome: cancelled`).
+    With or without it a call that fails after its request was sent is settled at the reserved
+    amount as unknown instead of released (a provider may bill a request it received). A failure
+    before the request was sent and a refused credential release.
+
+    **A sent call is held, never released or settled, by an interrupt** (T-43). A
+    non-`Exception` (an interrupt, a shutdown) after the request was sent writes a best-effort
+    `model.called` (`outcome: error`, `sent: true`, `reservation_open: true`, no cost), leaves
+    the reservation OPEN and is re-raised: the cost views count it unknown, and the reconciler
+    (a resumed run, or the run's own reconcile pass) charges it unknown once at its
+    reservation, never $0. A late answer settles the open hold (an `ok` row) or, after the
+    reconciler, records `settled_late`, once.
 
     A halted organization (E19) starts no call: `model.blocked` (`org_halted`, with the caller's
     `role`) is recorded, nothing is reserved and `OrgHalted` is raised. The same for a paused role
@@ -333,6 +358,7 @@ def call_model(
     authorize(context, request)
     at = now()
     price = _resolve(store, request, context, actor, prices, overrides, at, role, governed)
+    _refuse_oversized_input(store, request, context, actor, price, at, role)
     role_cap = org.role_of(context.agent_id).max_tokens
     task_cap = context.task_max_tokens
     capped = (role_cap is not None or task_cap is not None) and not context.cap_exempt
@@ -540,6 +566,7 @@ def call_model(
         errors: tuple[str, ...] = ()
         response: ModelResponse | None = None
         active: ModelProvider | None = None
+        seen = control.signal if control is not None else call_signal.CallSignal()
         try:
             if governed is not None and governance is not None:
                 governance.record_use(context, governed)  # the use, immediately before the call
@@ -552,7 +579,8 @@ def call_model(
                 active = provider  # type: ignore[assignment]
             assert active is not None
             if control is None:
-                response = active.complete(request)
+                with call_signal.bound(seen):
+                    response = active.complete(request)
             else:
                 calling, sending = active, request
                 response = control.run(lambda: calling.complete(sending), late=late.append)
@@ -564,11 +592,23 @@ def call_model(
             _note_attempts(extra, active)
             refused = exc.code if isinstance(exc, CredentialUnavailable) else None
             failure = type(exc).__name__ if refused is None else f"{type(exc).__name__}: {refused}"
+            kind = exc.kind if isinstance(exc, ProviderError) else None
+            if (  # T-43: an interrupt after the request was sent holds the reservation open
+                not isinstance(exc, Exception) and seen.sent
+            ):
+                held = _hold_sent(
+                    store, request, context, actor, reservation_id, failure,
+                    _ms(clock() - started), role, {**extra, "prompt_hash": prompt_hash, **marker},
+                    price,
+                )  # fmt: skip
+                if held:
+                    _LOG.warning("an interrupted call could not be noted: %s", ", ".join(held))
+                raise
             charged = (
-                control is not None
-                and control.signal.sent
+                seen.sent
                 and refused is None
                 and isinstance(exc, Exception)
+                and kind not in ("refused", "not_sent")  # R-21: it processed nothing: released
             )
             noted = {**extra, "prompt_hash": prompt_hash, **marker}
             took = _ms(clock() - started)
@@ -647,7 +687,9 @@ class _LateAnswers:
         try:
             self.finish(response)
         except ModelCallIncomplete:
-            pass  # `late`: recorded; anything else was recorded as far as the store allowed
+            # `late`: recorded. `late_unrecorded`: `_record_late` wrote its incident line.
+            # Anything else was recorded as far as the store allowed
+            pass
 
 
 def _record_late(
@@ -668,14 +710,28 @@ def _record_late(
 ) -> str | None:
     """If settling failed because the reservation was already closed (the reconciler got there
     first), record the late result and any cost that was not charged, in ONE transaction
-    (retried up to `attempts` times). Returns `late` once written, `late_unrecorded` if every try
-    failed, and None if the reservation is still open or can't be read (the ordinary
-    settle-failure path). Once the reservation is seen closed the caller must never treat it as
-    open again.
+    (retried up to `attempts` times). Written at most once per call: each try looks for the
+    call's `settled_late` or `ok` `model.called` (the history before its exclusive unit, what was
+    appended since inside it) and writes nothing when it is there, so a try whose commit took but
+    reported an error is never repeated (the entry and the adjustment commit together). A stream
+    that cannot be read writes nothing. Returns `late` once the record is known to be on the
+    ledger, `late_unrecorded` (with one ids-only incident line) if no try could confirm it
+    (written or not: unknown; a later call of this function is safe), and None if the reservation
+    is still open or can't be read (the ordinary settle-failure path). Once the reservation is
+    seen closed the caller must never treat it as open again.
     """
     try:
         stored = store.get_reservation(reservation_id)
     except Exception:
+        # None as for an open one, but said aloud: in a full outage nothing else records it
+        _LOG.warning(
+            "%s",
+            redact_text(
+                "late record not attempted, reservation unreadable: "
+                f"reservation={reservation_id} run={context.run_id} "
+                "stage=late_reservation_unreadable"
+            ),
+        )
         return None
     if stored is None or stored.reservation.status is ReservationStatus.OPEN:
         return None
@@ -690,12 +746,22 @@ def _record_late(
     else:
         missing = cost - Money.of(charged, cost.currency) if cost.amount > charged else None
         late_basis = basis
+    stream = run_stream(context.run_id)
+    # `ok`: the call's settlement and entry committed (unit Q). `settled_late`: an earlier try or
+    # writer of this record committed (ND2445). Any other row (the `cancelled` one of an
+    # abandoned call) still gets its `settled_late` row (R27)
+    done = ("ok", "settled_late")
     for _ in range(max(1, attempts)):
         try:
-            with store.transaction() as uow:
+            found, read_to = scan_entry(store, stream, reservation_id, done)  # no lock held
+            if found is not None:
+                return "late"
+            with store.transaction() as uow:  # no scope: an exclusive unit
+                if entry_in_unit(uow, stream, reservation_id, done, after=read_to) is not None:
+                    return "late"
                 uow.append(
                     EventDraft(
-                        stream=run_stream(context.run_id),
+                        stream=stream,
                         type=EventType.MODEL_CALLED,
                         actor=actor,
                         run_id=context.run_id,
@@ -738,6 +804,13 @@ def _record_late(
         except Exception:  # nothing partial: both entries or neither; try again
             continue
         return "late"
+    _LOG.warning(
+        "%s",
+        redact_text(
+            "late record not written or not confirmed: "
+            f"reservation={reservation_id} run={context.run_id} stage=late_unrecorded"
+        ),
+    )
     return "late_unrecorded"
 
 
@@ -842,6 +915,53 @@ def _abort(
     except Exception as exc:
         failed.append(f"record: {type(exc).__name__}")
     return tuple(failed)
+
+
+def _hold_sent(
+    store: Store,
+    request: ModelRequest,
+    context: CallContext,
+    actor: str,
+    reservation_id: str,
+    error: str,
+    latency: int,
+    role: str,
+    extra: Mapping[str, Any],
+    price: ResolvedPrice,
+) -> tuple[str, ...]:
+    """T-43: a call whose request was sent and that an interrupt cut is not released and not
+    settled. Best effort, one entry: `model.called` `outcome: error` with `sent: true` and
+    `reservation_open: true` and no cost, so every cost view counts it unknown
+    (`core.costs.call_cost_class`). The reservation stays OPEN and holds its money until the
+    reconciler charges it unknown once. Returns what failed; never raises an `Exception`."""
+    try:
+        _record(
+            store,
+            EventType.MODEL_CALLED,
+            context,
+            actor,
+            {
+                "reservation": reservation_id,
+                "agent": context.agent_id,
+                "role": role,
+                "provider": request.provider,
+                **_endpoint(request),
+                "model": request.model,
+                **extra,
+                "outcome": "error",
+                "error": error,
+                "sent": True,
+                "usage": None,
+                "latency_ms": latency,
+                "price": price.ledger_payload(),
+                "reservation_open": True,
+            },
+            cost=None,
+            cost_basis=None,
+        )
+    except Exception as exc:
+        return (f"record: {type(exc).__name__}",)
+    return ()
 
 
 def _charge_unknown(
@@ -957,8 +1077,9 @@ def _refuse_if_halted_or_paused(
             actor,
             {"agent": context.agent_id, "role": role, "reason": reason, "at": at.isoformat()},
         )
-    except Exception:  # best effort: the store may be what is down; the refusal stands
-        _LOG.warning("could not record model.blocked (%s)", reason, exc_info=True)
+    except Exception as exc:  # best effort: the store may be what is down; the refusal stands
+        # the type only: a message or cause may quote stored rows
+        _LOG.warning("could not record model.blocked (%s): %s", reason, type(exc).__name__)
     raise refusal
 
 
@@ -979,8 +1100,10 @@ def record_unevaluated(
                 "at": at.isoformat(),
             },
         )
-    except Exception:  # best effort
-        _LOG.warning("could not record model.blocked (breaker_evaluation_failed)", exc_info=True)
+    except Exception as exc:  # best effort; the type only: a message or cause may quote rows
+        _LOG.warning(
+            "could not record model.blocked (breaker_evaluation_failed): %s", type(exc).__name__
+        )
 
 
 def _resolve(
@@ -1030,6 +1153,58 @@ def _resolve(
             {"agent": context.agent_id, **price.ledger_payload()},
         )
     return price
+
+
+def _refuse_oversized_input(
+    store: Store,
+    request: ModelRequest,
+    context: CallContext,
+    actor: str,
+    price: ResolvedPrice,
+    at: datetime,
+    role: str,
+) -> None:
+    """Refuse, before anything is reserved or sent, a call whose estimated input is over the
+    price's `max_input_tokens` (above it the provider charges other rates, so the price would
+    under-cost the call). The estimate is `prompt_token_bound`, an upper bound; exactly the limit
+    is allowed. Recorded as `model.blocked` (`input_too_large`)."""
+    limit = None if price.price is None else price.price.max_input_tokens
+    estimate = request.prompt_token_bound
+    if limit is None or estimate <= limit:
+        return
+    detail = (
+        f"the estimated input is {estimate} tokens, over the {limit} this price covers; "
+        "the call was not sent"
+    )
+    _record(
+        store,
+        EventType.MODEL_BLOCKED,
+        context,
+        actor,
+        {
+            "agent": context.agent_id,
+            "provider": request.provider,
+            **_endpoint(request),
+            "model": request.model,
+            "role": role,
+            "reason": "input_too_large",
+            "detail": detail,
+            "estimated_input_tokens": estimate,
+            "max_input_tokens": limit,
+            "at": at.isoformat(),
+        },
+    )
+    raise ModelBlocked(
+        Block(
+            reason="input_too_large",
+            detail=detail,
+            subject=context.agent_id,
+            provider=request.provider,
+            model=request.model,
+            agent=context.agent_id,
+            role=role,
+        )
+    )
 
 
 def _trusted_usage(response: ModelResponse) -> ModelResponse:

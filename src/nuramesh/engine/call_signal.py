@@ -18,23 +18,34 @@ then leaves the call behind (**abandoned**). At most `MAX_ABANDONED` (8) abandon
 alive in one process; with none free the stop waits for its call to end. An abandoned call that
 still gets an answer hands it to `late` (the existing late path of the model client).
 
+**The deadline (T-37).** With `deadline` seconds set, the whole call (every
+attempt and wait of the adapter) is cut when they are used up: the call is abandoned the same way
+and `run` raises `CallDeadline` (`sent` says whether the request had gone out). In 0.1.x a
+deadline on a sent call is charged the reservation as unknown, like any sent failure; a late answer
+adds only what exceeds it. `TimeBudget` is what the adapters use so their own retries and waits end
+before the deadline does.
+
 Only the standard library is used here, and no HTTP client or socket module (the connection
 classes live in `engine/net_guard.py`, the one place that opens connections); the signal
 travels in a context variable, so no adapter
 signature changes and a call outside a runner step sees no signal at all.
 """
 
+import contextlib
 import contextvars
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, Final, TypeVar
 
 _LOG = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+ADAPTER_TOTAL_SECONDS: Final = 100.0
+"""The most an adapter spends on one call across its attempts and waits (T-37): under the
+gateway's 120 s deadline, so an adapter ends its own retries before the call is cut."""
 CLOSE_GRACE: Final = 3.0
 """Seconds a cut call gets to end before it is abandoned (R27: 2 s to see the stop, 3 to close)."""
 MAX_ABANDONED: Final = 8
@@ -49,6 +60,41 @@ class CallCancelled(Exception):  # noqa: N818 (named in the spec)
     def __init__(self, sent: bool) -> None:
         super().__init__("the call was stopped " + ("after" if sent else "before") + " it was sent")
         self.sent = sent
+
+
+class CallDeadline(Exception):  # noqa: N818 (named in the spec)
+    """The call used up its total deadline (T-37). `sent` says whether the request was handed to
+    the HTTP client. Fixed text: no provider text, no cause."""
+
+    def __init__(self, sent: bool) -> None:
+        super().__init__(
+            "the call passed its deadline " + ("after" if sent else "before") + " it was sent"
+        )
+        self.sent = sent
+
+
+class TimeBudget:
+    """The seconds an adapter may still spend on one call, across all its attempts and waits (T-37).
+    `urllib` timeouts are per socket operation, so without this three attempts of `timeout`
+    seconds each, plus waits, would run far past the gateway's deadline. `clock` is injectable."""
+
+    MIN_ATTEMPT: Final = 1.0
+    """The least time worth another attempt, in seconds."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._end = clock() + seconds
+
+    def remaining(self) -> float:
+        return max(0.0, self._end - self._clock())
+
+    def timeout(self, per_operation: float) -> float:
+        """The timeout for one network operation: never more than what is left."""
+        return max(0.1, min(per_operation, self.remaining()))
+
+    def allows_retry(self, wait: float) -> bool:
+        """Whether waiting `wait` seconds and trying again still leaves time for an attempt."""
+        return self.remaining() - wait >= self.MIN_ATTEMPT
 
 
 class CancelledBeforeSend(Exception):  # noqa: N818 (a signal inside the call)
@@ -136,6 +182,18 @@ def current() -> CallSignal | None:
     return _CURRENT.get()
 
 
+@contextlib.contextmanager
+def bound(signal: CallSignal) -> Iterator[None]:
+    """Make `signal` the current call's signal in this thread (the library and CLI path, which
+    has no `CallControl`): adapters then mark the call sent, so an interrupt can be told apart
+    from one before the send (T-43)."""
+    token = _CURRENT.set(signal)
+    try:
+        yield
+    finally:
+        _CURRENT.reset(token)
+
+
 def retry_wait(seconds: float) -> None:
     """The wait before the one retry of a stored-key read (R33, R38.10). In a
     runner's provider call a stop cuts it short and raises `CancelledBeforeSend`: the store is
@@ -220,7 +278,12 @@ class CallControl:
         close_grace: float = CLOSE_GRACE,
         max_abandoned: int = MAX_ABANDONED,
         slots: _Slots = ABANDONED,
+        deadline: float | None = None,
     ) -> None:
+        if deadline is not None and not deadline > 0:
+            raise ValueError("deadline must be positive")
+        self.deadline = deadline
+        """Total seconds the call may take (T-37); None: no deadline (a stop is the only cut)."""
         self.signal = CallSignal()
         self.close_grace = close_grace
         self.max_abandoned = max_abandoned
@@ -230,7 +293,8 @@ class CallControl:
 
     def run(self, call: Callable[[], T], *, late: Callable[[T], None]) -> T:
         """Make the call. Returns its answer (also when the answer arrived before a cut closed
-        the connection), raises what it raised, or raises `CallCancelled` when a stop cut it.
+        the connection), raises what it raised, raises `CallCancelled` when a stop cut it, or
+        `CallDeadline` when `deadline` seconds passed first.
         `late` gets the answer of an abandoned call, in the call's own thread."""
         signal = self.signal
         if signal.cancelled:  # stopped during the steps before the call: nothing is sent
@@ -262,16 +326,34 @@ class CallControl:
             target=lambda: context.run(body), name="nuramesh-model-call", daemon=True
         )
         thread.start()
+        expired = False
         try:
-            box.wake.wait()
-            if not box.done.is_set() and not box.done.wait(self.close_grace):
+            if self.deadline is None:
+                box.wake.wait()
+            elif not box.wake.wait(self.deadline):
+                expired = not box.done.is_set()
+            if expired:
+                # freeze `sent` first: an interrupt after this line must find the signal cancelled
+                signal.cancel()
+                self._abandon(
+                    box, force=True
+                )  # the deadline is not waited on: counted, left behind
+            elif not box.done.is_set() and not box.done.wait(self.close_grace):
                 if not self._abandon(box):  # no slot left: as slow as before, never unbounded
                     box.done.wait()
-        except BaseException:  # an interrupt of the waiting step: today's release path decides
+        except (
+            BaseException
+        ):  # an interrupt of the waiting step: cut the call so `sent` is final (T-43, M1)
+            # A late `mark_sent` refuses; the client decides held/released from it. Limit: a SECOND
+            # async interrupt landing before or inside this `cancel()` skips the freeze; that is
+            # inherent to async exceptions, and the client then reads `sent` as it stands.
+            signal.cancel()
             self._abandon(box, force=True)
             raise
         if box.abandoned:
             self.abandoned = True
+            if expired:
+                raise CallDeadline(signal.cancel())
             raise CallCancelled(signal.cancel())
         if box.ok:
             return box.value  # type: ignore[no-any-return]
@@ -292,3 +374,15 @@ class CallControl:
                 self._slots.take(self._slots.alive + 1)  # an interrupt cannot wait: counted too
             box.abandoned = True
             return True
+
+
+_REFUSED_STATUSES = frozenset({400, 401, 403, 404, 413, 422, 429})
+"""The one table of HTTP statuses that certainly processed nothing (gateway R-21): a call is
+released only if every sent attempt got one of these (sticky: one unclear sent attempt makes the
+call charged unknown, whatever the last attempt says). Private: adapters call `refused_status`
+(this leaf module avoids an import cycle with models)."""
+
+
+def refused_status(status: int, extra: frozenset[int] = frozenset()) -> bool:
+    """True when `status` is a definite refusal; a provider may add statuses through `extra`."""
+    return status in _REFUSED_STATUSES or status in extra

@@ -103,9 +103,12 @@ class CredentialSource:
         self._binding = binding
         self._agent = agent
 
-    def _token(self) -> str:
+    def _token(self, endpoint: str | None = None) -> str:
         if self._entra is None:
             self._entra = entra_token_provider()
+        for_endpoint = getattr(self._entra, "for_endpoint", None)
+        if for_endpoint is not None:  # the standard provider picks the scope of the host family
+            return str(for_endpoint(endpoint))
         return self._entra()
 
     def _bound(self, endpoint: str, name: str) -> str:
@@ -177,7 +180,7 @@ class CredentialSource:
         value: object = None
         try:
             if auth == "entra":
-                value = self._token()
+                value = self._token(endpoint)
             elif auth == "key_file":
                 value = self._key_file()
             else:

@@ -65,7 +65,13 @@ def setup(env: TeamEnv) -> Team:
     def work(task: Task, ctx: WorkContext) -> dict[str, Any]:
         reply = ctx.complete(
             [
-                Message(role="system", content="You support a review board. Be brief."),
+                Message(
+                    role="system",
+                    content=(
+                        "You support a review board. Be brief. "
+                        "Start a summary with 'Summary:' and a decision with 'Decision:'."
+                    ),
+                ),
                 Message(role="user", content=task.instructions),
             ],
             max_output_tokens=200,

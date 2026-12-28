@@ -3,6 +3,7 @@
 from nuramesh.stores.base import (
     AlreadyExistsError,
     ConcurrencyError,
+    EntryFilter,
     EventDraft,
     ExtensionRecord,
     FenceLost,
@@ -22,7 +23,7 @@ from nuramesh.stores.base import (
     fenced,
 )
 from nuramesh.stores.memory import MemoryStore
-from nuramesh.stores.sqlite import SqliteStore
+from nuramesh.stores.sqlite import SqliteStore, guards_missing_in_file
 
 __all__ = [
     "ExtensionRecord",
@@ -30,6 +31,7 @@ __all__ = [
     "ConcurrencyError",
     "FenceLost",
     "fenced",
+    "EntryFilter",
     "EventDraft",
     "MemoryStore",
     "NestedTransactionError",
@@ -37,6 +39,7 @@ __all__ = [
     "StreamTaken",
     "ProjectionError",
     "SqliteStore",
+    "guards_missing_in_file",
     "Store",
     "StoreBusyError",
     "StoreError",

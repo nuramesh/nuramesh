@@ -129,7 +129,7 @@ nuramesh breakers list --team my-team
 
 ## 9. Get a first approval into the app
 
-So far the approval was scripted (`--approve-as`). Here a run waits for a person, and you see the request on the app's **Approvals** page. You need the `server` and `content` extras (install the wheel as `"$WHEEL[yaml,server,content]"`), the web app and step 4 done: `try` also records the team's budgets, and a run without a budget is refused.
+So far the approval was scripted (`--approve-as`). Here you see a request for a person on the app's **Approvals** page. You need the `server` and `content` extras (install the wheel as `"$WHEEL[yaml,server,content]"`), the web app and step 4 done: `try` also records the team's budgets, and a run without a budget is refused.
 
 Terminal 1, the API with sign-in on and a runner for runs started through it (fake model only; `NURAMESH_REFRESH_GRACE_SECONDS=0` turns off the refresh grace window, which otherwise needs a server key):
 
@@ -166,6 +166,11 @@ nuramesh start my-team --plan first-approval.json --human "$NURAMESH_HUMAN"
 ```
 
 Within a few seconds the run reads "Waiting for you" and **Approvals** shows one pending request: the DevOps engineer asks to `merge` to `staging` (`GET /v1/approvals` lists it with `"status": "pending"`).
+
+**Known issue in 0.1.1: approving does not continue this run.** On the light engine a policy `ask`
+ends the task `needs_human`, although the app still shows "Waiting for you". Your decision is
+recorded, but the run does not continue, and a new run asks again. Human gates do work: a task at a
+human gate waits and goes on once the gate is decided.
 
 - **Deciding your own run.** You are the organization's only person who can decide, so approving this request is a solo approval: the app asks you to acknowledge it, and the API needs `acknowledge_solo: true` and the `action_digest` it showed you (without them, 403 `acknowledge_required`; denying needs neither). Once a second person holds the approver, admin or owner role, you cannot decide a request of a run you started: Approve and Deny both answer 403 `self_approval`, "you cannot approve your own work", and that other person decides it (Settings, Invites; [api.md](api.md)).
 - There is no approve command: a decision is made by a signed-in person, in the app or with `POST /v1/approvals/{id}/approve` or `/reject`.

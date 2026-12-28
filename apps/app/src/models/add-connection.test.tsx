@@ -196,7 +196,7 @@ describe("Add a connection: test", () => {
     await waitFor(() => { expect(screen.queryByRole("dialog")).not.toBeInTheDocument(); });
     const list = await screen.findByRole("list", { name: "Connections" });
     const item = within(list).getByText("openai-compatible (together)").closest("li") as HTMLElement;
-    expect(item).toHaveTextContent("https://api.together.xyz/v1");
+    expect(item).toHaveTextContent("https://api.together.ai/v1");
     expect(item).toHaveTextContent(/Key named in the operator's key binding file/);
     expect(within(item).getByRole("button", { name: "Disable openai-compatible (together)" })).toBeInTheDocument();
   });

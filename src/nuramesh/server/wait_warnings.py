@@ -264,8 +264,8 @@ def deliver_warnings(
     report = WarningReport()
     try:
         _pass(store, org_id, mail, state, content, report)
-    except Exception:
-        _LOG.warning("the wait warning delivery pass failed", exc_info=True)
+    except Exception as exc:  # the type only: a message or cause may quote stored values
+        _LOG.warning("the wait warning delivery pass failed: %s", type(exc).__name__)
         report.reason = report.reason or "error"
     return report
 

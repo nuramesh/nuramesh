@@ -100,6 +100,7 @@ from nuramesh.stores.base import (
     Clock,
     ConcurrencyError,
     ContentSubjectRow,
+    EntryFilter,
     EventDraft,
     ExtensionRecord,
     NestedTransactionError,
@@ -121,6 +122,7 @@ from nuramesh.stores.base import (
     clamped_expiry,
     derive_subjects,
     due_anchor_day,
+    entry_query,
     hash_org_pattern,
     keyed_ids_of,
     merged_expiry,
@@ -4584,6 +4586,36 @@ class PostgresStore(Store):
             (stream, after_seq, limit),
         )
         return iter([_event_from_row(row) for row in rows])
+
+    def read_entries(
+        self, stream: str, wanted: EntryFilter, *, after_seq: int = 0, limit: int
+    ) -> list[LedgerEvent]:
+        check_limit(limit)
+        where, params = entry_query(wanted, "%s", ' COLLATE "C"')
+        rows = self._query(
+            f"SELECT {_EVENT_COLUMNS} FROM ledger_events WHERE stream = %s AND seq > %s "
+            f"AND {where} ORDER BY seq LIMIT %s",
+            (stream, after_seq, *params, limit),
+        )
+        return [_event_from_row(row) for row in rows]
+
+    def check_stream_times(self, stream: str) -> None:
+        """Skipped when the database itself has validated every row (migration 19). A validated
+        constraint stays validated, so that answer is remembered per store."""
+        if getattr(self, "_times_validated", False):
+            return
+        validated = self._query(
+            "SELECT convalidated FROM pg_constraint WHERE conname = 'ledger_events_at_valid' "
+            "AND conrelid = 'ledger_events'::regclass"
+        )
+        if validated and validated[0]["convalidated"]:
+            self._times_validated = True
+            return
+        if self._query(
+            "SELECT 1 FROM ledger_events WHERE stream = %s AND NOT nuramesh_valid_at(at) LIMIT 1",
+            (stream,),
+        ):
+            raise BadTimeError(stream, None)
 
     def read_stream_positioned(
         self, stream: str, *, after_seq: int = 0, limit: int | None = None

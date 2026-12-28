@@ -42,6 +42,7 @@ from nuramesh.core.model_catalog import (
     effective_ref,
     effective_role_default,
     family_problems,
+    official_connections,
     price_problems,
     seed_payload,
 )
@@ -268,7 +269,9 @@ class CatalogService:
             ) from None
 
     def _book(self, view: LedgerView) -> PriceBook:
-        return view.catalog.price_book(self.prices)
+        book = view.catalog.price_book(self.prices)
+        # the official-host binding only; a voided free price is not applied here (as before)
+        return book.with_official(official_connections(book, view.connections))
 
     def _missing(self, provider: str, model: str, endpoint_id: str | None = None) -> CatalogRefused:
         return CatalogRefused(

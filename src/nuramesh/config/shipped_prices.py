@@ -31,7 +31,7 @@ from nuramesh.core.prices import (
 )
 
 FORMAT = 1
-ALLOWED_PROVIDERS = frozenset({"anthropic"})
+ALLOWED_PROVIDERS = frozenset({"anthropic", "openai-compatible", "azure-openai", "azure-ai"})
 STALE_AFTER_DAYS = 90
 
 E_DECIMAL = "rates must be decimal text"
@@ -56,7 +56,14 @@ _REQUIRED = (
     "retrieved_on",
     "source",
 )
-_OPTIONAL = ("source_url", "cached_input_per_million", "cache_write_per_million")
+_OPTIONAL = (
+    "source_url",
+    "cached_input_per_million",
+    "cache_write_per_million",
+    "max_input_tokens",
+    "official_host",
+    "processing",
+)
 _RATES = ("input_per_million", "output_per_million")
 _OPTIONAL_RATES = ("cached_input_per_million", "cache_write_per_million")
 _TOP = frozenset({"format", "list_version", "prices"})
@@ -128,6 +135,7 @@ def _check_no_number_rates(rows: list[Any]) -> None:
 
 # Canonical decimal text only: no sign, space, underscore, exponent, unicode digit or leading zero.
 _PLAIN_DECIMAL = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]+)?")
+_PLAIN_INT = re.compile(r"[1-9][0-9]*")
 
 
 def _row(raw: Any) -> ShippedRow:
@@ -157,6 +165,20 @@ def _row(raw: Any) -> ShippedRow:
     try:
         retrieved = date.fromisoformat(raw["retrieved_on"])
         moment = datetime.fromisoformat(raw["effective_from"])
+        extra: dict[str, Any] = {}
+        limit = raw.get("max_input_tokens")
+        if limit is not None:
+            if not isinstance(limit, _JsonNumber) or _PLAIN_INT.fullmatch(limit.text) is None:
+                raise ValueError("max_input_tokens must be a whole number")
+            extra["max_input_tokens"] = int(limit.text)
+        if raw.get("official_host") is not None:
+            if not isinstance(raw["official_host"], str):
+                raise ValueError("official_host must be text")
+            extra["official_host"] = raw["official_host"]
+        if raw.get("processing") is not None and raw["processing"] != "global":
+            raise ValueError("processing must be global")
+        if raw.get("processing") is not None:
+            extra["processing"] = raw["processing"]
         price = Price.model_validate(
             {
                 "provider": raw["provider"],
@@ -165,6 +187,7 @@ def _row(raw: Any) -> ShippedRow:
                 "effective_from": moment,
                 "source": raw["source"],
                 **rates,
+                **extra,
             }
         )
         url = raw.get("source_url")

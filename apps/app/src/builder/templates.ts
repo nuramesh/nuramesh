@@ -707,7 +707,7 @@ function enrich(template: Template): Template {
       cos: "anthropic/claude-opus-5-5",
       developer: "anthropic/claude-sonnet-5-5",
       tester: "anthropic/claude-sonnet-5-5",
-      reviewer: "openai/gpt-4.1-mini",
+      reviewer: "openai/gpt-6-luna",
       devops: "anthropic/claude-sonnet-5-5",
     });
     for (const id of ["developer", "tester", "devops"]) doc = addCheck(doc, "reviewer", id);
@@ -722,8 +722,8 @@ function enrich(template: Template): Template {
     doc = withModels(doc, {
       "chief-of-staff": "anthropic/claude-opus-5-5",
       "change-summarizer": "anthropic/claude-sonnet-5-5",
-      "code-reviewer": "openai/gpt-4.1-mini",
-      "security-reviewer": "google/gemini-2.5-pro",
+      "code-reviewer": "openai/gpt-6-luna",
+      "security-reviewer": "google/gemini-3.8-flash",
     });
     doc = addCheck(addCheck(doc, "code-reviewer", "change-summarizer"), "security-reviewer", "change-summarizer");
     doc = addRule(doc, "chief-of-staff", { action: "delegate", decision: "allow", target: "*" });
@@ -734,7 +734,7 @@ function enrich(template: Template): Template {
       "scrum-master": "anthropic/claude-sonnet-5-5",
       developer: "anthropic/claude-sonnet-5-5",
       tester: "anthropic/claude-sonnet-5-5",
-      reviewer: "openai/gpt-4.1-mini",
+      reviewer: "openai/gpt-6-luna",
     });
     for (const id of ["developer-1", "developer-2"]) doc = addCheck(doc, "reviewer", id);
     doc = addRule(doc, "product-owner", { action: "delegate", decision: "allow", target: "*" });
@@ -748,7 +748,7 @@ function enrich(template: Template): Template {
       "flow-lead": "anthropic/claude-opus-5-5",
       developer: "anthropic/claude-sonnet-5-5",
       tester: "anthropic/claude-sonnet-5-5",
-      reviewer: "openai/gpt-4.1-mini",
+      reviewer: "openai/gpt-6-luna",
     });
     doc = addCheck(doc, "reviewer", "developer");
     doc = addRule(doc, "flow-lead", { action: "delegate", decision: "allow", target: "*" });
@@ -761,8 +761,8 @@ function enrich(template: Template): Template {
     doc = withModels(doc, {
       chair: "anthropic/claude-opus-5-5",
       "change-summarizer": "anthropic/claude-sonnet-5-5",
-      "correctness-reviewer": "openai/gpt-4.1-mini",
-      "security-reviewer": "google/gemini-2.5-pro",
+      "correctness-reviewer": "openai/gpt-6-luna",
+      "security-reviewer": "google/gemini-3.8-flash",
       "maintainability-reviewer": "mistral/mistral-large-latest",
     });
     for (const reviewer of ["correctness-reviewer", "security-reviewer", "maintainability-reviewer"]) doc = addCheck(doc, reviewer, "change-summarizer");
@@ -774,7 +774,7 @@ function enrich(template: Template): Template {
       "support-lead": "anthropic/claude-opus-5-5",
       "triager": "anthropic/claude-sonnet-5-5",
       "responder": "anthropic/claude-sonnet-5-5",
-      "reply-checker": "openai/gpt-4.1-mini",
+      "reply-checker": "openai/gpt-6-luna",
     });
     doc = addCheck(doc, "reply-checker", "triager");
     doc = addRule(doc, "support-lead", { action: "delegate", decision: "allow", target: "*" });
@@ -787,7 +787,7 @@ function enrich(template: Template): Template {
       "sales-lead": "anthropic/claude-opus-5-5",
       "qualifier": "anthropic/claude-sonnet-5-5",
       "outreach-writer": "anthropic/claude-sonnet-5-5",
-      "claims-checker": "openai/gpt-4.1-mini",
+      "claims-checker": "openai/gpt-6-luna",
     });
     doc = addCheck(doc, "claims-checker", "qualifier");
     doc = addRule(doc, "sales-lead", { action: "delegate", decision: "allow", target: "*" });
@@ -800,7 +800,7 @@ function enrich(template: Template): Template {
       "qa-lead": "anthropic/claude-opus-5-5",
       "test-designer": "anthropic/claude-sonnet-5-5",
       "test-runner": "anthropic/claude-sonnet-5-5",
-      "test-reviewer": "openai/gpt-4.1-mini",
+      "test-reviewer": "openai/gpt-6-luna",
     });
     doc = addCheck(doc, "test-reviewer", "test-designer");
     doc = addRule(doc, "qa-lead", { action: "delegate", decision: "allow", target: "*" });
@@ -817,7 +817,7 @@ function enrich(template: Template): Template {
       "ops-lead": "anthropic/claude-opus-5-5",
       "change-planner": "anthropic/claude-sonnet-5-5",
       "staging-checker": "anthropic/claude-sonnet-5-5",
-      "change-reviewer": "openai/gpt-4.1-mini",
+      "change-reviewer": "openai/gpt-6-luna",
     });
     doc = addCheck(doc, "change-reviewer", "change-planner");
     doc = addRule(doc, "ops-lead", { action: "delegate", decision: "allow", target: "*" });
@@ -833,7 +833,7 @@ function enrich(template: Template): Template {
     const spec = LAUNCH_CHECKS[template.id];
     if (spec !== undefined) {
       // Models by kind: the verifier is a different family from the work it checks.
-      const family = { chief_of_staff: "anthropic/claude-opus-5-5", worker: "anthropic/claude-sonnet-5-5", verifier: "openai/gpt-4.1-mini" };
+      const family = { chief_of_staff: "anthropic/claude-opus-5-5", worker: "anthropic/claude-sonnet-5-5", verifier: "openai/gpt-6-luna" };
       doc = withModels(doc, Object.fromEntries(doc.org.roles.map((r) => [r.id, family[r.kind]])));
       const kinds = new Map(doc.org.roles.map((r) => [r.id, r.kind]));
       const worker = doc.org.agents.find((a) => kinds.get(a.role) === "worker" && a.reports_to !== null);

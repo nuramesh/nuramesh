@@ -25,6 +25,18 @@ where `*` and `?` stay inside one path segment (they don't match `/`) and `**` m
 segments, and except for `run_command` (below). Matching is case-sensitive and must cover the whole
 target.
 
+**`use_tool` and `external_message` (#2028, #2029).** A wildcard `allow` covers one token. A token
+break is any of: `; | & ` ( ) < >`, a control character (C0 except tab, and DEL), any whitespace
+or Unicode category Cc, Cf, Zl, Zp or Zs character (space, tab, NBSP, U+200B, U+0085, U+2028),
+and, for `use_tool`, `$ \\ " ' { } ! # ~ % ,`; for `external_message`, `$ \\ " ' { } ! % , [ ]`
+(not `#` or `~`) and a second `@`. The full-width comma U+FF0C is not a break. A text with a
+break is allowed only by a rule that is that exact text with no `*` or `?`, or by a rule that is
+exactly `*`. `*` and `?` are always wildcards (no escapes). So `allow use_tool git*` does not
+allow `git status; rm -rf x` or `git status`, and `allow external_message *@acme.example` does not
+allow `evil@x.example,ceo@acme.example`. A `deny` or `ask` also matches the whole text, any one
+token of it or (message) any `@`-pair of it; a refusal pattern that spans several tokens (with a
+space) only matches the whole text.
+
 **`run_command` (policy contract 2, ND54).** A command is matched as an **argument list**, never as
 text, and commands run as argument lists, never through a shell. The command text is split into
 words (POSIX quoting, no expansion); a rule pattern is split the same way and compared word by word
@@ -576,6 +588,79 @@ def command_matches(pattern: str, text: str, decision: "Decision") -> bool:
     return any(_has_run(pattern_words, words) for words in _segments(text))
 
 
+# #2028, #2029: a wildcard `allow` for `use_tool` or `external_message` covers ONE token. A text
+# with a shell-active character (`;|&$` quotes, backslash, ...), any control or line-break
+# character, any space or, for a message, an address-list or display-name character (`,<>()[]%!`,
+# a second `@`) is not one token, so `git*` never allows `git status; rm -rf x` and `*@acme.example`
+# never allows `evil@x.example,ceo@acme.example`. Such a text is allowed only by an exact,
+# wildcard-free rule text (or a rule that is exactly `*`); a deny or ask rule also looks at every
+# part of it.
+_TOKEN_KINDS = frozenset({ActionKind.USE_TOOL, ActionKind.EXTERNAL_MESSAGE})
+_SHELL_ACTIVE = CONTROL_CHARACTERS | frozenset("$\\\"'{}!#~%,")
+_TOKEN_BREAKS = {
+    ActionKind.USE_TOOL: _SHELL_ACTIVE,
+    ActionKind.EXTERNAL_MESSAGE: (CONTROL_CHARACTERS | frozenset("$\\\"'{}!%,<>()[]")),
+}
+
+
+def _is_breaking(ch: str, kind: ActionKind) -> bool:
+    """A character that ends a token: a listed one, whitespace, or any control, format, line or
+    paragraph separator or non-ASCII separator (NBSP, U+200B, U+2028, U+0085, ...). The full-width
+    comma U+FF0C (category Po) is not a break."""
+    if ch in _TOKEN_BREAKS[kind] or ch.isspace():
+        return True
+    return unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp", "Zs"}
+
+
+def is_single_token(text: str, kind: ActionKind) -> bool:
+    """Whether `text` is one token for `use_tool` or `external_message` (see above)."""
+    if any(_is_breaking(ch, kind) for ch in text):
+        return False
+    return kind is not ActionKind.EXTERNAL_MESSAGE or text.count("@") <= 1
+
+
+def _token_parts(text: str, kind: ActionKind) -> list[str]:
+    """`text` cut at every token break (a message's `@`-less pieces stay: refusals look at all)."""
+    parts: list[str] = []
+    current: list[str] = []
+    for ch in text:
+        if _is_breaking(ch, kind):
+            if current:
+                parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if current:
+        parts.append("".join(current))
+    return parts
+
+
+def token_matches(pattern: str, text: str, kind: ActionKind, decision: "Decision") -> bool:
+    """Whether a `use_tool` or `external_message` rule's `pattern` matches `text` (#2028, #2029).
+    Strict for an `allow`, wide for a refusal (as for `run_command`)."""
+    if decision is Decision.ALLOW:
+        if pattern == "*" or is_single_token(text, kind):
+            return glob_match(pattern, text, kind)
+        return pattern == text and "*" not in pattern and "?" not in pattern
+    if glob_match(pattern, text, kind):
+        return True
+    if is_single_token(text, kind):
+        return False
+    parts = _token_parts(text, kind)
+    # a refusal also sees each token and each token cut at a second `@` (`a@b@c` holds `a@b`)
+    return any(glob_match(pattern, part, kind) for part in parts) or any(
+        glob_match(pattern, piece, kind) for part in parts for piece in _at_pieces(part)
+    )
+
+
+def _at_pieces(part: str) -> list[str]:
+    """`a@b@c` gives `a@b` and `b@c`: the addresses a lenient mail parser could read in it."""
+    pieces = part.split("@")
+    if len(pieces) <= 2:
+        return []
+    return [f"{pieces[i]}@{pieces[i + 1]}" for i in range(len(pieces) - 1)]
+
+
 def glob_match(pattern: str, target: str, kind: ActionKind) -> bool:
     """Whether the whole `target` matches `pattern` (module docstring), in time proportional to the
     target's length: no backtracking, so no pattern can make a decision hang."""
@@ -644,6 +729,8 @@ class PolicyRule(_Frozen):
         assert action.target is not None
         if self.action is ActionKind.RUN_COMMAND:
             return command_matches(self.target, action.target, self.decision)
+        if self.action in _TOKEN_KINDS:
+            return token_matches(self.target, action.target, self.action, self.decision)
         if self.action is ActionKind.NETWORK and self.decision is not Decision.ALLOW:
             found = _HOST_PORT.fullmatch(action.target)
             if found is not None:

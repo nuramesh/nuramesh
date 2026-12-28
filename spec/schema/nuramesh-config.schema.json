@@ -1474,10 +1474,39 @@
           ],
           "title": "Input Per Million"
         },
+        "max_input_tokens": {
+          "anyOf": [
+            {
+              "maximum": 1000000000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The most input tokens one call may send at this price (the model's short-context limit, above which the provider charges other rates). A call whose estimated input is over it is refused before anything is spent. Unset: no limit.",
+          "title": "Max Input Tokens"
+        },
         "model": {
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$",
           "title": "Model",
           "type": "string"
+        },
+        "official_host": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Shipped rows only; refused in an operator price.",
+          "title": "Official Host"
         },
         "output_per_million": {
           "anyOf": [
@@ -1489,6 +1518,20 @@
             }
           ],
           "title": "Output Per Million"
+        },
+        "processing": {
+          "anyOf": [
+            {
+              "const": "global",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Shipped rows only; refused in an operator price.",
+          "title": "Processing"
         },
         "provider": {
           "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$",

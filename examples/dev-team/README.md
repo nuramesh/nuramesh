@@ -55,11 +55,11 @@ Tasks: 3 done
       gate deploy-plan (rule): passed by gate:rule
       gate approve-deploy (human): passed by human:demo
 Budgets:
-  developer-monthly (agent developer): spent 0.001335 of 5.00, reserved 0.000000
+  developer-monthly (agent developer): spent 0.001572 of 5.00, reserved 0.000000
   devops-monthly (agent devops): spent 0 of 5.00, reserved 0
-  rb-486e135495bd (run first-run): spent 0.003471 of 2.00, reserved 0.000000
-  reviewer-monthly (agent reviewer): spent 0.002136 of 5.00, reserved 0.000000
-Spend: $0.003471 (2 calls)
+  rb-486e135495bd (run first-run): spent 0.003942 of 2.00, reserved 0.000000
+  reviewer-monthly (agent reviewer): spent 0.002370 of 5.00, reserved 0.000000
+Spend: $0.003942 (2 calls)
 Ledger: run:first-run seq 48, head 53fd2a4039bbec2f… (verified)
 ```
 

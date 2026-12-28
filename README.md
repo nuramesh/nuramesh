@@ -1,15 +1,15 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-    <img src="docs/assets/logo-light.svg" alt="NuraMesh" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/nuramesh/nuramesh/raw/main/docs/assets/logo-dark.svg">
+    <img src="https://github.com/nuramesh/nuramesh/raw/main/docs/assets/logo-light.svg" alt="NuraMesh" width="320">
   </picture>
 </p>
 
 <h3 align="center">The Control Plane for AI Agents.</h3>
 
 <p align="center">
-  <a href="https://github.com/nuramesh/nuramesh/releases"><img alt="Release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-71D9A0?labelColor=141833"></a>
-  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-71D9A0?labelColor=141833"></a>
+  <a href="https://github.com/nuramesh/nuramesh/releases"><img alt="Release v0.1.1" src="https://img.shields.io/badge/release-v0.1.1-71D9A0?labelColor=141833"></a>
+  <a href="https://github.com/nuramesh/nuramesh/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-71D9A0?labelColor=141833"></a>
   <a href="https://github.com/nuramesh/nuramesh/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nuramesh/nuramesh/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://www.linkedin.com/company/nuramesh"><img alt="Follow @NuraMesh on LinkedIn" src="https://img.shields.io/badge/-%40NuraMesh-71D9A0?logo=data%3Aimage%2Fpng%3Bbase64%2CiVBORw0KGgoAAAANSUhEUgAAACgAAAAiCAYAAAAtZZsLAAADGElEQVR42u2Yu2sVQRTGf7PZmGBCFCIpNIWIBhSDNtHCJ6IGX4gggo1WltpaiLWVoH%2BBldgogqBBLQQJiJUo%2BADBwkcTJEp8BJN797M5I8dhb7i5udkqB4bZnTk78813zpw5s0HSeuAGsB0IVqoQAbPAI%2BAsMOXanZY0LmlWUqHqpS5pRtJVSUjKrf5XMmMuK2GuAGpWLyaLAdjh5vxPMqM5KwEXXPtigowYSiUvYS76wHvgDbAO2OxWuxgS5kKfMifgOjAMnAC2ApesvaBqkTTtHLaQ9M45aS4p2PNT06m1cZPUbMxxmyMr2ySevTrwwpjNbZPkVp47hiuTPPGDAGx0puw0QDUzeVY1QM9gh9XDwEUDOWvgzgD7E73KGcQxdAU4CLwEhoDDiV49YTI44LEvjqWkf0EA42QFsAvY6UJPlujEtsKFCbk%2Br5f2LwhgHRgDfrq2LuAQ0G3vT4BJB7ATOG4A7gP3gE%2FAMmCtWeNISyBdmIln8S9Jfel2l%2FTFdApJm5K%2BHkkTkk6WfBfLqKRJCy1FK2HGm2%2BlsdNpdV%2By6hXW3mV1P3AauG1tXe7b3J4fAucSF2jJxNHMRRIfvdSSZOKjFYA%2FyWJrVufAHdt4W5o9lbI2n6U9wFHgFLCmwaYZM3DFQhhsBdxq4LGFJYBvwD7gtSNC9t5SoG5VOmziC8AGc4e6%2BfH5JCYCTNh7VhWD0VTbnK9FGUryS4Dp%2BWyUrE1ZMUBvSTDvLrlnqGoTV5YsLAFsJRtaYrDd%2BaA3Q%2BbM0VHyXewPSRhJg3jmiuZLSt4gbHxPjqOpJDxMWd%2BMayu729ZKjrUfTVi1iAvKG4A%2BBnx1yt0upmFH2KAxGC9S%2FQmLwdpGHZN1u2PTIFj7DLwACJKmk8kb%2FUnISgZqxp%2BLErMHlzUF4Jll78uAEWC5sf8qnyOya46bvxqsvhm9svHi%2BwgwYEB%2FA3tiQlkkxa80OCYa9Qf358EXlejRYL54zf0A7DWAnzPg5hyTLnaJFrzl%2FL8XeGB7YCBI6gYuA7tdOAkV%2FLyMO%2F8ucM18eBVwwC5cg8Dbv7weegC4c5JBAAAAAElFTkSuQmCC&labelColor=141833"></a>
   <a href="https://x.com/NuraMeshAI"><img alt="Follow @NuraMeshAI on X" src="https://img.shields.io/badge/-%40NuraMeshAI-71D9A0?logo=x&logoColor=white&labelColor=141833"></a>
@@ -17,7 +17,7 @@
 
 <div align="center">
 
-[Docs](https://docs.nuramesh.com) · [Quickstart](https://docs.nuramesh.com/get-started/quickstart/) · [Examples](examples/) · [Discussions](https://github.com/nuramesh/nuramesh/discussions) · [Security](SECURITY.md)
+[Docs](https://docs.nuramesh.com) · [Quickstart](https://docs.nuramesh.com/get-started/quickstart/) · [Examples](https://github.com/nuramesh/nuramesh/tree/main/examples/) · [Discussions](https://github.com/nuramesh/nuramesh/discussions) · [Security](https://github.com/nuramesh/nuramesh/blob/main/SECURITY.md)
 
 </div>
 
@@ -26,9 +26,9 @@ agents as a graph. NuraMesh adds verification gates, evals per role, budgets wit
 canon from Git, an append-only ledger of every action, and default-deny autonomy policies. It builds on
 existing frameworks (LangGraph first) and does not replace them. Status: pre-1.0, interfaces may change.
 
-![NuraMesh architecture: the command line, API server, web app and SDKs drive the trust layer, which checks your LangGraph agent team with policies, budgets and gates and records every action in the audit ledger](docs/assets/architecture.svg)
+![NuraMesh architecture: the command line, API server, web app and SDKs drive the trust layer, which checks your LangGraph agent team with policies, budgets and gates and records every action in the audit ledger](https://github.com/nuramesh/nuramesh/raw/main/docs/assets/architecture.svg)
 
-![The NuraMesh web app: the Workflow builder with the Dev team template loaded (sample data)](docs/assets/app-builder.png)
+![The NuraMesh web app: the Workflow builder with the Dev team template loaded (sample data)](https://github.com/nuramesh/nuramesh/raw/main/docs/assets/app-builder.png)
 
 *The web app's Workflow builder with the Dev team template loaded (a screenshot of the app on its
 built-in sample data).*
@@ -105,9 +105,9 @@ explains each step, including how to run the sample team's tests in a container.
 ## Resources
 
 - [Documentation](https://docs.nuramesh.com) and [Install options](https://docs.nuramesh.com/get-started/install/)
-- [Templates](https://docs.nuramesh.com/get-started/templates/) and [examples](examples/)
+- [Templates](https://docs.nuramesh.com/get-started/templates/) and [examples](https://github.com/nuramesh/nuramesh/tree/main/examples/)
 - [Model governance](https://docs.nuramesh.com/concepts/model-governance/)
 - [Command line](https://docs.nuramesh.com/reference/cli/) and [REST API](https://docs.nuramesh.com/reference/api/)
 - [Environment variables](https://docs.nuramesh.com/reference/environment/) and [Telemetry](https://docs.nuramesh.com/guides/telemetry/)
 - [Self-hosting preview](https://docs.nuramesh.com/guides/self-hosting/) (coming soon, not yet supported)
-- [Contributing](CONTRIBUTING.md), [Code of conduct](CODE_OF_CONDUCT.md) and [Discussions](https://github.com/nuramesh/nuramesh/discussions)
+- [Contributing](https://github.com/nuramesh/nuramesh/blob/main/CONTRIBUTING.md), [Code of conduct](https://github.com/nuramesh/nuramesh/blob/main/CODE_OF_CONDUCT.md) and [Discussions](https://github.com/nuramesh/nuramesh/discussions)

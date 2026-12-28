@@ -57,3 +57,4 @@ deploy/compose/secrets/
 deploy/compose/.env
 *.key
 pytest-output.txt
+.hypothesis/

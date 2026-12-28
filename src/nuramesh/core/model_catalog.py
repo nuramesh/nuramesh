@@ -44,6 +44,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Annotated, Any, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -55,7 +56,7 @@ from pydantic import (
     model_validator,
 )
 
-from nuramesh.core.endpoints import fingerprint, is_loopback, normalise
+from nuramesh.core.endpoints import fingerprint, host_of, is_loopback, normalise
 from nuramesh.core.ledger import EventType, LedgerEvent
 from nuramesh.core.models import (
     ENDPOINT_NOT_ALLOWED,
@@ -373,8 +374,55 @@ class CatalogFold:
         model, so an invalid newest free price makes the model unpriced and never falls back to an
         older paid version (spec openai-compatible 12.3). A free price holds only while its
         connection is active, still loopback and still at the endpoint it was declared for."""
-        book = PriceBook(prices=(*base.prices, *self.price_versions)).with_shipped(base.shipped)
-        return book if connections is None else void_broken_free_prices(book, connections)
+        book = (
+            PriceBook(prices=(*base.prices, *self.price_versions))
+            .with_shipped(base.shipped)
+            .with_global(global_models(self.entries.values()))
+        )
+        if connections is None:
+            return book
+        return void_broken_free_prices(book, connections).with_official(
+            official_connections(book, connections)
+        )
+
+
+def global_models(entries: Iterable["CatalogEntry"]) -> set[tuple[str, str]]:
+    """The `(provider, model)` of each endpoint-less entry whose processing scope is `global`: the
+    only deployments a shipped row with `processing: global` may price."""
+    return {
+        (e.provider, e.model) for e in entries if e.endpoint_id is None and e.processing == "global"
+    }
+
+
+def official_connections(
+    book: PriceBook, connections: "ConnectionsState"
+) -> dict[tuple[str, str], str]:
+    """The `(provider, endpoint_id)` of each active `openai-compatible` connection that is at the
+    host of a shipped row's `official_host` (https, that host exactly, default port, no user
+    info), mapped to that host. Read from the connection as it is now, so a repoint ends it."""
+    hosts = {r.official_host for r in book.shipped if r.official_host is not None}
+    found: dict[tuple[str, str], str] = {}
+    if not hosts:
+        return found
+    for record in connections.records():
+        if record.provider != OPENAI_COMPATIBLE or record.endpoint_id is None:
+            continue
+        try:
+            parts = urlsplit(record.endpoint)
+            port = parts.port
+        except ValueError:
+            continue
+        host = host_of(record.endpoint)
+        if (
+            record.status == "active"
+            and parts.scheme == "https"
+            and host in hosts
+            and parts.username is None
+            and parts.password is None
+            and port in (None, 443)
+        ):
+            found[(record.provider, record.endpoint_id)] = host or ""
+    return found
 
 
 def void_broken_free_prices(book: PriceBook, connections: "ConnectionsState") -> PriceBook:
@@ -386,8 +434,10 @@ def void_broken_free_prices(book: PriceBook, connections: "ConnectionsState") ->
         return book
 
     gone = {id(p) for p in broken}
-    voided = PriceBook(prices=tuple(p for p in book.prices if id(p) not in gone)).with_shipped(
-        book.shipped
+    voided = (
+        PriceBook(prices=tuple(p for p in book.prices if id(p) not in gone))
+        .with_shipped(book.shipped)
+        .with_global(book.global_models)
     )
     times: dict[tuple[str, str | None, str], list[datetime]] = {}
     for b in broken:
@@ -648,9 +698,21 @@ def effective_role_default(
 def _priced(
     prices: PriceBook, overrides: tuple[PriceOverride, ...]
 ) -> set[tuple[str, str | None, str]]:
-    return {(p.provider, p.endpoint_id, p.model) for p in (*prices.prices, *prices.shipped)} | {
-        (o.provider, o.endpoint_id, o.model) for o in overrides
+    keys = {(p.provider, p.endpoint_id, p.model) for p in prices.prices}
+    keys |= {
+        (p.provider, None, p.model)
+        for p in prices.shipped
+        if p.official_host is None
+        and (p.processing is None or (p.provider, p.model) in prices.global_models)
     }
+    # a row bound to the provider's own host prices only the connections at that host
+    keys |= {
+        (p.provider, endpoint_id, p.model)
+        for (provider, endpoint_id), host in prices.official.items()
+        for p in prices.shipped
+        if p.provider == provider and p.official_host == host
+    }
+    return keys | {(o.provider, o.endpoint_id, o.model) for o in overrides}
 
 
 def price_problems(

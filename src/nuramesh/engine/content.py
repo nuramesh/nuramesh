@@ -1180,8 +1180,8 @@ class ContentService:
             return self.store.upsert_security_log_count(entry)
         except NestedTransactionError:
             raise
-        except Exception:
-            _LOG.warning("could not record %s for %s", kind, org_id, exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may hold secrets
+            _LOG.warning("could not record %s for %s: %s", kind, org_id, type(exc).__name__)
             return None
 
     def reason_retention_days(self) -> int:
@@ -1339,8 +1339,10 @@ class ContentService:
                 continue
             try:
                 text = self.read_in(uow, org_id, content_id, actor=SCRUB_ACTOR, why="erasure_scrub")
-            except ContentError:
-                _LOG.warning("could not read a stored configuration to scrub it", exc_info=True)
+            except ContentError as exc:  # the type only: a cause may quote stored key-ring values
+                _LOG.warning(
+                    "could not read a stored configuration to scrub it: %s", type(exc).__name__
+                )
                 continue
             if text is None:
                 continue
@@ -2660,9 +2662,11 @@ class LedgerHashing:
             except NestedTransactionError:
                 self._alerts = pending[index:] + self._alerts
                 return
-            except Exception:
+            except Exception as exc:  # the type only: a message or cause may hold secrets
                 _LOG.warning(
-                    "could not record content.capture_failed for %s", org_id, exc_info=True
+                    "could not record content.capture_failed for %s: %s",
+                    org_id,
+                    type(exc).__name__,
                 )
 
 

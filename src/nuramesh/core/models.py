@@ -194,8 +194,31 @@ class ModelResponse(_Frozen):
         return self.text.encode("utf-8", "surrogatepass")
 
 
+FAILURE_KINDS = ("refused", "unclear", "not_sent")
+"""`refused`: a definite refusal that processed nothing. `unclear`: the request was sent and the
+outcome is unclear. `not_sent`: it failed before the request was sent."""
+
+
 class ProviderError(Exception):
-    """A provider couldn't answer (timeout, rate limit, outage). The call is not charged."""
+    """A provider couldn't answer (timeout, rate limit, outage). The call is not charged.
+
+    Optional structured fields (gateway R-34), set by an adapter that knows them and carried in the
+    exception itself: `kind` (one of `FAILURE_KINDS`), `http_status` and `retry_after` (seconds,
+    already clamped). An exception raised without them is unchanged: `kind` is None."""
+
+    def __init__(
+        self,
+        *args: object,
+        kind: str | None = None,
+        http_status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(*args)
+        if kind is not None and kind not in FAILURE_KINDS:
+            raise ValueError(f"unknown provider failure kind: {kind}")
+        self.kind = kind
+        self.http_status = http_status
+        self.retry_after = retry_after
 
 
 class ModelProvider(Protocol):

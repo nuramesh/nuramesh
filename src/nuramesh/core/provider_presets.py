@@ -31,22 +31,22 @@ PRESETS: tuple[ProviderPreset, ...] = (
         "gemini",
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         False,
         True,
     ),
     ProviderPreset(
-        "groq", "Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", False, True
+        "groq", "Groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b", False, True
     ),
     ProviderPreset(
         "together",
         "Together AI",
-        "https://api.together.xyz/v1",
-        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "https://api.together.ai/v1",
+        "MiniMaxAI/MiniMax-M3.1-Flash",
         False,
         True,
     ),
-    ProviderPreset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4.1", False, True),
+    ProviderPreset("openai", "OpenAI", "https://api.openai.com/v1", "gpt-6-luna", False, True),
     ProviderPreset(
         "ollama", "Ollama (local)", "http://127.0.0.1:11434/v1", "llama3.1", True, False
     ),

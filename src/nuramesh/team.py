@@ -121,10 +121,49 @@ def load_team_module(root: Path) -> ModuleType:
         raise TeamError(f"{path} can't be imported")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except SyntaxError as exc:
+        sys.modules.pop(name, None)
+        line = exc.lineno or 1
+        what = exc.msg or "invalid syntax"
+        raise TeamError(
+            f"{path}:{line}: syntax error: {what}. Fix team.py and run the command again."
+        ) from None
+    except ImportError as exc:
+        sys.modules.pop(name, None)
+        raise TeamError(
+            f"{path}: import failed: {exc}. Fix the import in team.py (or install the package) "
+            "and run the command again."
+        ) from None
+    except KeyboardInterrupt:
+        sys.modules.pop(name, None)
+        raise
+    except BaseException as exc:  # any failure of the user's own code: one clean line (#1993)
+        sys.modules.pop(name, None)
+        raise TeamError(_load_failure(path, exc)) from None
     if not callable(getattr(module, "setup", None)):
         raise TeamError(f"{path} doesn't define setup(env)")
     return module
+
+
+def _load_failure(path: Path, exc: BaseException) -> str:
+    """One line for an exception raised while `team.py` loads: its type, a short message and the
+    line of the failing statement in `team.py` when the traceback has one."""
+    line = None
+    resolved = str(path.resolve())
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename in (str(path), resolved):
+            line = tb.tb_lineno  # the deepest frame inside team.py
+        tb = tb.tb_next
+    detail = str(exc.code) if isinstance(exc, SystemExit) else str(exc)
+    detail = " ".join(detail.split())[:200]
+    where = f"{path}:{line}" if line else str(path)
+    what = f"{type(exc).__name__} while loading team.py"
+    if detail:
+        what += f": {detail}"
+    return f"{where}: {what}. Fix team.py and run the command again."
 
 
 def setup_team(module: ModuleType, env: TeamEnv) -> Team:

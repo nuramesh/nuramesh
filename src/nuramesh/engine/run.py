@@ -95,6 +95,7 @@ from nuramesh.core.content import (
     LedgerHashKind,
     key_id,
 )
+from nuramesh.core.costs import call_cost_class, malformed_call, spend_entries
 from nuramesh.core.evals import EvalConfig
 from nuramesh.core.gate_config import definition_problems, verifier_problems
 from nuramesh.core.gates import (
@@ -1186,10 +1187,18 @@ class RunEngine:
 
     def _release_open_reservations(self, run_id: str) -> None:
         """A stopped run leaves nothing reserved: all workers are done, so any open reservation
-        is a leak (a worker killed mid-call); give it back now, not after the reconciler's age."""
-        for stored in self.store.reservations_for_run(run_id, ReservationStatus.OPEN):
+        is a leak (a worker killed mid-call); give it back now, not after the reconciler's age.
+        A held call (sent, then interrupted) is charged, never given back (T-43)."""
+        open_ones = self.store.reservations_for_run(run_id, ReservationStatus.OPEN)
+        if not open_ones:
+            return
+        try:
+            held = self._held_reservations(run_id)
+        except Exception:  # unreadable: release nothing; the reconciler charges what is left
+            return
+        for stored in open_ones:
             try:
-                if self.settings.runner_calls:
+                if self.settings.runner_calls or stored.reservation.id in held:
                     # real-models design R27 (owner, OQ10 A): a left-over of a call that was sent
                     # is charged, never released. Nothing durable says whether a dead try's
                     # request was sent, so a left-over is taken as sent (it may over-count, it
@@ -1213,6 +1222,17 @@ class RunEngine:
                 )
             except Exception:  # noqa: S112 (the reconciler closes what is left)
                 continue
+
+    def _held_reservations(self, run_id: str) -> set[str]:
+        """The reservations of calls whose request was sent and whose money is still held
+        (`model.called` with `sent` and `reservation_open`): never released."""
+        return {
+            str(e.payload.get("reservation"))
+            for e in self.store.read_stream(run_stream(run_id))
+            if e.type == EventType.MODEL_CALLED
+            and e.payload.get("sent") is True
+            and e.payload.get("reservation_open") is True
+        }
 
     # -- model calls -------------------------------------------------------------------------
 
@@ -1388,8 +1408,8 @@ class RunEngine:
         self._running.release()
         try:
             self.hashing.flush_alerts()
-        except Exception:
-            _LOG.warning("the ledger-hash alert flush failed", exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may hold secrets
+            _LOG.warning("the ledger-hash alert flush failed: %s", type(exc).__name__)
 
     def _run(
         self, run_id: str, plan: Sequence[PlannedTask] | Planner, *, resume: bool = False
@@ -1977,14 +1997,30 @@ class RunEngine:
         """Cancel a task because its role is paused (E19): its open reservations are given back,
         the reason is `role_paused`. The run goes on. A reservation of a call that is still
         mid-call (a worker that fans out) is left open: that call settles it itself, so its spend
-        is recorded normally; the run-end release and the reconciler close it if the call dies."""
+        is recorded normally; the run-end release and the reconciler close it if the call dies.
+        A held call (sent, then interrupted) is charged, never given back (T-43)."""
+        held: set[str] | None
+        try:
+            held = self._held_reservations(run_id)
+        except Exception:  # unreadable: release nothing; the reconciler charges what is left
+            held = None
         for stored in self.store.reservations_for_run(run_id, ReservationStatus.OPEN):
-            if stored.reservation.context.task_id != task_id:
+            if held is None or stored.reservation.context.task_id != task_id:
                 continue
             with self._in_flight_lock:
                 if stored.reservation.id in self._in_flight:
                     continue
             try:
+                if stored.reservation.id in held:
+                    settle_reservation(
+                        self.store,
+                        stored.reservation.id,
+                        actual=None,
+                        cost_basis=CostBasis.UNKNOWN,
+                        actor=self.settings.actor,
+                        details={"role_paused": True, "mode": "charge_unknown"},
+                    )
+                    continue
                 release_reservation(
                     self.store,
                     stored.reservation.id,
@@ -3759,29 +3795,32 @@ def unknown_charges(events: Sequence[Any]) -> dict[str, str]:
 
 
 def run_spend_line(events: Sequence[Any]) -> SpendLine:
-    """The run's model-call spend from its `model.called` entries (a cost is recorded once, there).
-    An unknown call's charge is the `budget_charge` of the settlement with the same reservation."""
+    """The run's model-call spend from its model call entries (`spend_entries`: a cost is recorded
+    once, there). An unknown call's charge is the `budget_charge` of the settlement with the same
+    reservation."""
     charges = unknown_charges(events)
     known = Decimal(0)
     calls = 0
     unknown: list[UnknownCostCall] = []
-    for e in events:
-        if e.type != EventType.MODEL_CALLED.value:
-            continue
-        outcome = e.payload.get("outcome")
-        settle_failed = outcome == "settle_failed"  # paid, cost not recorded: unknown (sec. 1)
-        if not settle_failed and outcome not in ("ok", "settled_late"):
-            continue
-        if not settle_failed and e.cost is None and getattr(e, "cost_basis", None) is None:
-            continue  # no amount and no basis: nothing was spent (costs sec. 1)
+    for e in spend_entries(events):
+        unreadable = malformed_call(e, old_entries_ok=True)
+        kind = (
+            "unknown"
+            if unreadable
+            else call_cost_class(
+                e.payload, amount=e.cost is not None, basis=getattr(e, "cost_basis", None)
+            )
+        )
+        if kind == "none":
+            continue  # nothing was spent (costs sec. 1)
         calls += 1
-        if e.cost is not None and not settle_failed:
+        if kind == "known" and e.cost is not None:
             known += e.cost.amount
-        elif settle_failed or getattr(e, "cost_basis", None) is not None:
+        else:
             payload = e.payload
             unknown.append(
                 UnknownCostCall(
-                    model=payload_model_ref(payload),
+                    model="unreadable" if unreadable else payload_model_ref(payload),
                     charged=charges.get(str(payload.get("reservation"))),
                     task_id=e.task_id,
                 )

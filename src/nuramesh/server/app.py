@@ -23,7 +23,7 @@ import math
 import os
 import re
 import threading
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import asynccontextmanager
@@ -38,13 +38,15 @@ from urllib.parse import urlsplit
 import anyio
 import anyio.to_thread
 from fastapi import Depends, FastAPI, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import websocket_request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError, WebSocketRequestValidationError
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.websockets import WebSocketState
 
 from nuramesh.config.shipped_prices import ShippedPriceError, load_shipped
-from nuramesh.core.auth import Permission, address_key
+from nuramesh.core.auth import MAX_PASSWORD_LENGTH, Permission, address_key
 from nuramesh.core.breakers import DisableReason
 from nuramesh.core.budgets import BudgetExceededError
 from nuramesh.core.config import (
@@ -59,8 +61,9 @@ from nuramesh.core.content import ContentKind
 from nuramesh.core.entitlements import EntitlementRequired, Entitlements, NoEntitlements
 from nuramesh.core.identity import MailSender
 from nuramesh.core.ledger import Actor, EventType
+from nuramesh.core.log_redaction import error_type
 from nuramesh.core.model_catalog import effective_ref
-from nuramesh.core.money import Money
+from nuramesh.core.money import CurrencyMismatchError, Money
 from nuramesh.core.people import is_human_id
 from nuramesh.core.policy import ApprovalError, ApprovalMode, ApprovalStatus
 from nuramesh.core.presets import effective_suites
@@ -144,7 +147,7 @@ from nuramesh.server.agent_credentials import (
     AgentSettings,
     agent_directory,
 )
-from nuramesh.server.auth import install_auth, problem_response
+from nuramesh.server.auth import SetupBody, install_auth, problem_response
 from nuramesh.server.authz import Authorizer, Caller
 from nuramesh.server.autonomy_routes import install_autonomy
 from nuramesh.server.costs_api import install_costs
@@ -401,6 +404,13 @@ class Unblock(_StrictBody):
     reason: str = Field(min_length=1, max_length=1_000)
     new_limit: str | None = Field(default=None, max_length=40, description="a decimal amount")
 
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("reason must not be blank")
+        return value
+
 
 _DECLARED_FIELDS = frozenset(
     name
@@ -411,7 +421,12 @@ _DECLARED_FIELDS = frozenset(
 
 class _OncePerMinute:
     """Counts events per label and logs the count at most once a minute per label.
-    It names the label and the count only, never a key, an id or an address."""
+    It names the label and the count only, never a key, an id or an address. Real labels are
+    `class=<anonymous|signed_in>`, `kind=<caller kind>` and `error=<class name or invalid>`; any
+    other text is logged as the one fixed label `label=other`."""
+
+    _FIELDS = frozenset({"class", "kind", "error"})
+    _MAX_VALUE = 40
 
     def __init__(self, event: str, clock: Callable[[], float]) -> None:
         self.event, self._clock = event, clock
@@ -419,7 +434,23 @@ class _OncePerMinute:
         self._counts: dict[str, int] = {}
         self._last: dict[str, float] = {}
 
+    @classmethod
+    def _bounded(cls, label: str) -> str:
+        """The label if it is `<field>=<identifier>` (at most 40 ASCII characters), else
+        `label=other`: free text can never reach the log."""
+        field, sep, value = label.partition("=")
+        if (
+            sep
+            and field in cls._FIELDS
+            and 0 < len(value) <= cls._MAX_VALUE
+            and value.isascii()
+            and value.isidentifier()
+        ):
+            return label
+        return "label=other"
+
     def note(self, label: str) -> None:
+        label = self._bounded(label)
         now = self._clock()
         with self._lock:
             self._counts[label] = self._counts.get(label, 0) + 1
@@ -463,6 +494,34 @@ class VerifyControls:
     caller_limit: RateLimiter
 
 
+SETUP_REDEEM_PATH = "/v1/auth/setup/redeem"
+
+
+def _setup_problem(error: Mapping[str, Any]) -> dict[str, str]:
+    """One validation error of the setup body as fixed text: where it is and what rule it broke."""
+    loc = tuple(error["loc"])
+    # only the setup body's own declared names are spelled out; anything else the client sent is
+    # `<key>`, never echoed
+    if len(loc) == 2 and loc[0] == "body" and loc[1] in SetupBody.model_fields:
+        where = f"body.{loc[1]}"
+    else:
+        where = _where(loc)
+    kind = error["type"]
+    if where == "body.password" and kind == "string_too_long":
+        message = f"the password is longer than {MAX_PASSWORD_LENGTH} characters"
+    elif kind == "missing":
+        message = "is required"
+    elif kind == "extra_forbidden":
+        message = "unknown field"
+    elif kind == "string_too_long":
+        message = "is too long"
+    elif kind == "string_too_short":
+        message = "is too short"
+    else:
+        message = "is not valid"
+    return {"where": where, "path": "$." + where.removeprefix("body."), "message": message}
+
+
 def _where(loc: tuple[Any, ...]) -> str:
     """Where a validation error is, by position and declared names only: a key the client sent
     (an unknown field, a map key, an index) is never echoed."""
@@ -493,18 +552,32 @@ def _model_field_names() -> frozenset[str]:
     return frozenset(names)
 
 
+_CLIENT_DOC_MAX_DEPTH = 100  # no real config nests this deep
+_CLIENT_DOC_MAX_NODES = 200_000
+
+
 def _client_strings(value: Any, into: set[str] | None = None) -> set[str]:
-    """Every string (key or value) in a JSON document the client sent, numbers as text."""
+    """Every string (key or value) in a JSON document the client sent, numbers as text.
+
+    Iterative and bounded: a document nested past `_CLIENT_DOC_MAX_DEPTH` or larger than
+    `_CLIENT_DOC_MAX_NODES` is refused as 422 invalid_request, never a 500.
+    """
     found = set() if into is None else into
-    if isinstance(value, dict):
-        for k, v in value.items():
-            found.add(str(k))
-            _client_strings(v, found)
-    elif isinstance(value, list):
-        for v in value:
-            _client_strings(v, found)
-    elif value is not None and not isinstance(value, bool):
-        found.add(str(value))
+    todo: list[tuple[Any, int]] = [(value, 0)]
+    nodes = 0
+    while todo:
+        item, depth = todo.pop()
+        nodes += 1
+        if depth > _CLIENT_DOC_MAX_DEPTH or nodes > _CLIENT_DOC_MAX_NODES:
+            raise Problem(422, "invalid_request", "the request is invalid")
+        if isinstance(item, dict):
+            for k, v in item.items():
+                found.add(str(k))
+                todo.append((v, depth + 1))
+        elif isinstance(item, list):
+            todo.extend((v, depth + 1) for v in item)
+        elif item is not None and not isinstance(item, bool):
+            found.add(str(item))
     return found
 
 
@@ -1019,8 +1092,11 @@ def create_app(
             return
         try:
             dispatch_pending_starts(store, starter)
-        except Exception:  # noqa: BLE001 - the ticker must outlive one bad pass
-            logging.getLogger("nuramesh.server").error("dispatch pass failed", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the ticker must outlive one bad pass
+            # the type only: a message or cause may quote stored values
+            logging.getLogger("nuramesh.server").error(
+                "dispatch pass failed: %s", type(exc).__name__
+            )
 
     warning_state = WarningState()
 
@@ -1034,8 +1110,11 @@ def create_app(
         assert content is not None
         try:
             content.expire()
-        except Exception:  # noqa: BLE001 - the ticker must outlive one bad pass
-            logging.getLogger("nuramesh.server").error("content expiry failed", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the ticker must outlive one bad pass
+            # the type only: a message or cause may quote stored values
+            logging.getLogger("nuramesh.server").error(
+                "content expiry failed: %s", type(exc).__name__
+            )
 
     key_sweeper: KeySweeper | None = None
     if secret_store is not None:
@@ -1260,6 +1339,17 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def _invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+        if request.url.path == SETUP_REDEEM_PATH:
+            # the first owner has no one to ask: name the field and the password rule, with fixed
+            # texts only, never the value or an unknown key the client sent (#2008)
+            return _render(
+                Problem(
+                    422,
+                    "invalid_request",
+                    "the request is invalid",
+                    problems=[_setup_problem(e) for e in exc.errors()],
+                )
+            )
         if request.url.path.startswith("/v1/auth/"):
             # passwords and tokens: say nothing about which field or value was wrong
             return _render(Problem(422, "invalid_request", "the request is invalid"))
@@ -2579,8 +2669,9 @@ def create_app(
                         ],
                     }
                     for problem in verification.repository_problems:
+                        # the code only: a detail can quote a path or an error message
                         logging.getLogger("nuramesh.server").warning(
-                            "anchor repository problem %s: %s", problem.code, problem.detail
+                            "anchor repository problem: %s", problem.code
                         )
                 except (AnchorError, OSError) as exc:
                     anchors_state.update(
@@ -2588,7 +2679,9 @@ def create_app(
                         error="the anchors could not be checked (repository, branch, key or "
                         "signatures); see the server log",
                     )
-                    logging.getLogger("nuramesh.server").warning("anchor check failed: %s", exc)
+                    logging.getLogger("nuramesh.server").warning(
+                        "anchor check failed: %s", error_type(exc)
+                    )
             except ImportError:
                 anchors_state.update(checked=False, error="anchors need nuramesh[anchors]")
         results = []
@@ -2788,6 +2881,31 @@ def create_app(
         live["n"] += 1
         return True
 
+    @asynccontextmanager
+    async def contained(websocket: WebSocket) -> AsyncIterator[None]:
+        """Wraps the whole body of a live socket handler, from the accept on, so nothing it raises
+        reaches the server, which would log the text and traceback. A client that has left is
+        silent; any other failure is logged by its type only."""
+        try:
+            yield
+        except WebSocketDisconnect:
+            return
+        except Exception as exc:
+            # a send on a closed socket (`WebSocketDisconnected`) leaves this state behind
+            if websocket.application_state is WebSocketState.DISCONNECTED:
+                return
+            logging.getLogger("nuramesh.server").error("live events failed: %s", error_type(exc))
+            with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                await websocket.close(code=1011)
+
+    @app.exception_handler(WebSocketRequestValidationError)
+    async def refuse_bad_socket_query(
+        websocket: WebSocket, exc: WebSocketRequestValidationError
+    ) -> None:
+        """FastAPI refuses a bad query before the handler runs: contain that close too."""
+        async with contained(websocket):
+            await websocket_request_validation_exception_handler(websocket, exc)
+
     async def serve_events(
         websocket: WebSocket, wanted: set[str] | None, cursor: dict[str, int]
     ) -> None:
@@ -2856,12 +2974,19 @@ def create_app(
         finally:
             for task in (pusher, watcher):
                 task.cancel()
-        failure = pusher.exception() if pusher.done() and not pusher.cancelled() else None
-        if failure is not None and not isinstance(failure, WebSocketDisconnect | RuntimeError):
-            # a closed socket is the only expected way to end; anything else is logged, not hidden
-            logging.getLogger("nuramesh.server").error("live events failed", exc_info=failure)
-            with contextlib.suppress(RuntimeError):
-                await websocket.close(code=1011)
+        failures = [
+            task.exception() for task in (pusher, watcher) if task.done() and not task.cancelled()
+        ]
+        failure = next((found for found in failures if found is not None), None)
+        if failure is None or isinstance(failure, WebSocketDisconnect):
+            return
+        # A disconnect is told by the socket, never by the class of the error: a RuntimeError is
+        # also what any other bug raises. A send on a closed socket leaves this state behind.
+        if websocket.application_state is WebSocketState.DISCONNECTED:
+            return
+        logging.getLogger("nuramesh.server").error("live events failed: %s", error_type(failure))
+        with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+            await websocket.close(code=1011)
 
     @app.websocket("/v1/events")
     async def events(websocket: WebSocket) -> None:
@@ -2877,16 +3002,17 @@ def create_app(
         events appended by **another process** (the CLI writing the same database) arrive too, and
         a missed notification (R1.21's LISTEN/NOTIFY layer) can only delay an update.
         """
-        await websocket.accept()
-        if not isinstance(websocket.scope.get("state", {}).get("caller"), Caller):
-            await websocket.close(code=1008)  # the authorizer always sets one; never guess
-            return
-        if not await take_slot(websocket):
-            return
-        try:
-            await events_session(websocket)
-        finally:
-            live["n"] -= 1
+        async with contained(websocket):
+            await websocket.accept()
+            if not isinstance(websocket.scope.get("state", {}).get("caller"), Caller):
+                await websocket.close(code=1008)  # the authorizer always sets one; never guess
+                return
+            if not await take_slot(websocket):
+                return
+            try:
+                await events_session(websocket)
+            finally:
+                live["n"] -= 1
 
     async def events_session(websocket: WebSocket) -> None:
         try:
@@ -2895,6 +3021,8 @@ def create_app(
             )
         except TimeoutError:
             await websocket.close(code=1008)  # subscribe first; a late message is never ignored
+            return
+        except WebSocketDisconnect:
             return
         if first["type"] == "websocket.disconnect":
             return
@@ -2919,27 +3047,28 @@ def create_app(
         """One run's live ledger: no subscribe message needed. `?after_seq=N` resumes after entry
         N (the `seq` of the last event the client saw); the messages are those of `/v1/events`.
         Closes with 4404 if the run has no ledger stream."""
-        await websocket.accept()
-        who = websocket.scope.get("state", {}).get("caller")
-        if not isinstance(who, Caller):
-            await websocket.close(code=1008)  # the authorizer always sets one; never guess
-            return
-        if not await take_slot(websocket):
-            return
-        try:
-            stream = f"run:{run_id}"
-            known = False
-            if _SLUG.fullmatch(run_id):  # a store call may block: off the event loop
-                known = await anyio.to_thread.run_sync(scope.visible, who.org_id, stream)
-            if not known:
-                await websocket.close(code=4404)
+        async with contained(websocket):
+            await websocket.accept()
+            who = websocket.scope.get("state", {}).get("caller")
+            if not isinstance(who, Caller):
+                await websocket.close(code=1008)  # the authorizer always sets one; never guess
                 return
-            if not 0 <= after_seq <= MAX_SEQ:
-                await websocket.close(code=1003)
+            if not await take_slot(websocket):
                 return
-            await serve_events(websocket, {stream}, {stream: after_seq})
-        finally:
-            live["n"] -= 1
+            try:
+                stream = f"run:{run_id}"
+                known = False
+                if _SLUG.fullmatch(run_id):  # a store call may block: off the event loop
+                    known = await anyio.to_thread.run_sync(scope.visible, who.org_id, stream)
+                if not known:
+                    await websocket.close(code=4404)
+                    return
+                if not 0 <= after_seq <= MAX_SEQ:
+                    await websocket.close(code=1003)
+                    return
+                await serve_events(websocket, {stream}, {stream: after_seq})
+            finally:
+                live["n"] -= 1
 
     # -- approvals and budgets ---------------------------------------------------------------
 
@@ -3481,6 +3610,8 @@ def create_app(
                 )
         except ContentError as exc:
             raise _content_problem(exc, stored.balance.budget.org_id) from None
+        except CurrencyMismatchError as exc:
+            raise Problem(409, "currency_mismatch", str(exc).splitlines()[0][:300]) from None
         except (ValueError, BudgetExceededError) as exc:
             raise Problem(409, "unblock_refused", str(exc).splitlines()[0][:300]) from None
 

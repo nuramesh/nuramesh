@@ -486,16 +486,57 @@
    "org": "demo",
    "run_id": "run-demo-window",
    "spend": {
-    "at_least": null,
-    "by_agent": [],
-    "by_model": [],
-    "calls": 0,
-    "cost_unknown_calls": 0,
+    "at_least": {
+     "amount": "0",
+     "currency": "USD"
+    },
+    "by_agent": [
+     {
+      "agent": "chief",
+      "calls": 1,
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 1
+     },
+     {
+      "agent": "developer",
+      "calls": 1,
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 1
+     },
+     {
+      "agent": "reviewer",
+      "calls": 1,
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 1
+     }
+    ],
+    "by_model": [
+     {
+      "calls": 3,
+      "model": "unknown/unknown",
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 3
+     }
+    ],
+    "calls": 3,
+    "cost_unknown_calls": 3,
     "total": {
      "amount": "0",
      "currency": "USD"
     },
-    "unknown_cost_calls": 0
+    "unknown_cost_calls": 3
    },
    "started_at": "2026-10-24T09:00:01+00:00",
    "started_by": "system",
@@ -1008,16 +1049,39 @@
    "org": "demo",
    "run_id": "run-closed-window",
    "spend": {
-    "at_least": null,
-    "by_agent": [],
-    "by_model": [],
-    "calls": 0,
-    "cost_unknown_calls": 0,
+    "at_least": {
+     "amount": "0",
+     "currency": "USD"
+    },
+    "by_agent": [
+     {
+      "agent": "devops",
+      "calls": 1,
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 1
+     }
+    ],
+    "by_model": [
+     {
+      "calls": 1,
+      "model": "unknown/unknown",
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 1
+     }
+    ],
+    "calls": 1,
+    "cost_unknown_calls": 1,
     "total": {
      "amount": "0",
      "currency": "USD"
     },
-    "unknown_cost_calls": 0
+    "unknown_cost_calls": 1
    },
    "started_at": "2026-10-24T09:00:01+00:00",
    "started_by": "system",
@@ -1328,16 +1392,39 @@
    "org": "demo",
    "run_id": "run-unrolled-window",
    "spend": {
-    "at_least": null,
-    "by_agent": [],
-    "by_model": [],
-    "calls": 0,
-    "cost_unknown_calls": 0,
+    "at_least": {
+     "amount": "0",
+     "currency": "USD"
+    },
+    "by_agent": [
+     {
+      "agent": "tester",
+      "calls": 1,
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 1
+     }
+    ],
+    "by_model": [
+     {
+      "calls": 1,
+      "model": "unknown/unknown",
+      "total": {
+       "amount": "0",
+       "currency": "USD"
+      },
+      "unknown_cost_calls": 1
+     }
+    ],
+    "calls": 1,
+    "cost_unknown_calls": 1,
     "total": {
      "amount": "0",
      "currency": "USD"
     },
-    "unknown_cost_calls": 0
+    "unknown_cost_calls": 1
    },
    "started_at": "2026-10-24T09:00:01+00:00",
    "started_by": "system",
@@ -1545,12 +1632,12 @@
      "org": "demo",
      "run_id": "run-unrolled-window",
      "spend": {
-      "calls": 0,
+      "calls": 1,
       "total": {
        "amount": "0",
        "currency": "USD"
       },
-      "unknown_cost_calls": 0
+      "unknown_cost_calls": 1
      },
      "started_at": "2026-10-24T09:00:01+00:00",
      "started_by": "system",
@@ -1575,12 +1662,12 @@
      "org": "demo",
      "run_id": "run-next-day",
      "spend": {
-      "calls": 0,
+      "calls": 1,
       "total": {
        "amount": "0",
        "currency": "USD"
       },
-      "unknown_cost_calls": 0
+      "unknown_cost_calls": 1
      },
      "started_at": "2026-10-24T09:00:01+00:00",
      "started_by": "system",
@@ -1605,12 +1692,12 @@
      "org": "demo",
      "run_id": "run-closed-window",
      "spend": {
-      "calls": 0,
+      "calls": 1,
       "total": {
        "amount": "0",
        "currency": "USD"
       },
-      "unknown_cost_calls": 0
+      "unknown_cost_calls": 1
      },
      "started_at": "2026-10-24T09:00:01+00:00",
      "started_by": "system",
@@ -1635,12 +1722,12 @@
      "org": "demo",
      "run_id": "run-demo-window",
      "spend": {
-      "calls": 0,
+      "calls": 3,
       "total": {
        "amount": "0",
        "currency": "USD"
       },
-      "unknown_cost_calls": 0
+      "unknown_cost_calls": 3
      },
      "started_at": "2026-10-24T09:00:01+00:00",
      "started_by": "system",

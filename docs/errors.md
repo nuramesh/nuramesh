@@ -30,7 +30,6 @@ codes are sorted). A status of `any` means the status of the underlying HTTP err
 | `approval_refused` | 409 | The approval cannot take that answer. The detail says why: it is no longer pending, the answerer is not a human or may not answer it, or no reason was given. | Fetch the approval and check its state; answer a pending one as an allowed human, with a reason. |
 | `authentication_required` | 401, 403 | The route needs a signed-in person and the request has none. | Sign in (the server was started with `--auth off`: restart it without that flag), then retry. |
 | `autonomy_unavailable` | 503 | Earned autonomy cannot be computed (the grants or the evidence cannot be read), so the request fails closed. | Retry later; if it persists, check the store and the ledger for damage. |
-| `bad_ledger_entry` | 500 | A `model.called` ledger entry could not be read as a cost. The cost view refuses to guess. | Report it to the operator; the ledger entry needs inspection. |
 | `bad_request` | 400 | A dashboard request carries a query parameter that is not allowed (an `organization` or `org` parameter: the organization is always the session's, never an input). | Remove the parameter; sign in as a member of the organization you want. |
 | `bad_window` | 400 | A dashboard time window is not valid: a timestamp that does not parse or is out of range, or `from` not before `to` (an empty window is refused too). | Send ISO 8601 UTC instants with `from` not after `to`. |
 | `breaker_tripped` | 409 | The breaker is tripped, so it cannot be disabled. | Reset the breaker first, then disable it. |
@@ -46,6 +45,7 @@ codes are sorted). A status of `any` means the status of the underlying HTTP err
 | `credential_limit` | 409 | The agent already has the maximum number of live credentials. | Revoke an old credential, then issue the new one. |
 | `credential_not_active` | 409 | The credential is not active, or the agent's definition changed after it was issued. | Issue a new credential for the agent. |
 | `csrf_invalid` | 403 | The `X-CSRF-Token` header is missing or wrong on a state-changing request made with a session cookie. | Send the CSRF token from sign-in in the `X-CSRF-Token` header. |
+| `currency_mismatch` | 409 | A budget block cannot be lifted: the budget and an organization budget are in different currencies, so the extra spend cannot be compared with what the organization budget has left (no conversion is ever done). Nothing was written. | Define the budgets in the same currency, then retry. |
 | `cursor_invalid` | 400 | The `cursor` of a list request is unreadable, belongs to another route, or names a row that no longer exists. | Start again without a cursor and follow `next_cursor` from the first page. |
 | `customer_data_not_enabled` | 422 | The organization has not enabled customer data, so a run start that keeps plan text is refused. | Customer data is a deployment switch (`NURAMESH_CUSTOMER_DATA_ENABLED`) the deployment owner turns on after the legal documents are in place; it is not an organization setting. Retry once the deployment has it. |
 | `damaged_run` | 409 | A run in the organization holds a stored time that is not real, so the cost views and the dashboards cannot be answered. Only that organization is affected. | The operator must repair the run's stream; then retry. |
@@ -82,7 +82,7 @@ codes are sorted). A status of `any` means the status of the underlying HTTP err
 | `invalid_host` | 400 | The `Host` header is not one the server answers for. | Call the server by an allowed host name. |
 | `invalid_invite` | 403 | This invitation link is not valid (wrong, used, expired or revoked: one answer for all). | Ask the owner for a new invitation. |
 | `invalid_period` | 400 | The period is reversed (`from` after `to`) or longer than the maximum days. | Send `from` before `to` and a shorter period. |
-| `invalid_request` | 400, 422 | The request body or query is not valid; the detail (and `problems`, if present) names the field. | Fix the named field and send again. |
+| `invalid_request` | 400, 422 | The request body or query is not valid; the detail (and `problems`, if present) names the field. A config document nested more than 100 levels or with more than 200000 values is also refused here. | Fix the named field and send again. |
 | `invalid_reset_token` | 403 | The password-reset link is wrong, expired, used or revoked (one answer for every case). | Ask for a new reset link. |
 | `invalid_revoke_link` | 403 | The token revoke link is wrong, expired or used (one answer for every case). | Revoke the token from the app instead. |
 | `invalid_setup_token` | 403 | The setup token is wrong, used or expired. The answer is the same for all three on purpose. | Ask the operator for a new setup token. |
@@ -104,7 +104,6 @@ codes are sorted). A status of `any` means the status of the underlying HTTP err
 | `mfa_required` | 403 | A stored model key change needs a fresh multi-factor step-up (within 10 minutes). | Step up with your code, then retry. |
 | `mfa_required_by_policy` | 409 | The organization requires multi-factor sign-in for owners, so it cannot be turned off here. | Ask an owner to change the organization policy. |
 | `mfa_unavailable` | 403,503 | This server has no readable auth key for multi-factor sign-in (or the person's factor is sealed under a key that is not loaded). | Use a recovery code, or ask the operator to fix `NURAMESH_AUTH_KEY_FILE`. |
-| `mixed_currencies` | 409 | The ledger holds more than one currency, so a single total would be wrong. | Ask the operator; a cost view needs one currency. |
 | `never_grantable` | 400 | This kind of action can never be granted to an agent. | Keep the action behind a human approval. |
 | `no_config` | 409 | The server was started without an organization (or the run's organization is unknown). | Start the server with a configuration file that names the organization. |
 | `no_content_store` | 409 | A reason is needed and the server has no content store. | Configure the content store, then retry. |
@@ -135,7 +134,7 @@ codes are sorted). A status of `any` means the status of the underlying HTTP err
 | `plan_invalid` | 422 | The plan is not well formed. | Fix the plan against the schema and start again. |
 | `plan_too_many_tasks` | 422 | The plan has more tasks than a run start accepts. | Split the plan into smaller runs. |
 | `price_version_exists` | 409 | A price with this version already exists for the model. | Add the price with a new version. |
-| `range_too_large` | 422 | The range holds too many ledger entries or periods to answer. | Narrow the period and ask again. |
+| `range_too_large` | 422 | The range holds too many periods to answer (more than 1,000 with `series`). The scorecard and the cost views have no entry bound; grants, demotion and proposals keep a 100,000-entry bound and fail closed instead of answering 422. | Narrow the period and ask again. |
 | `rate_limited` | 429 | Too many calls or failed attempts from this client, token, credential or connection test; too many unauthenticated `GET /v1/health` calls from one client; or too many ledger verify calls (`/v1/ledger/verify`, `/v1/runs/{id}/ledger/verify`, `/v1/ledger/{stream}/verify`: 600 a minute per signed-in credential, 60 per unauthenticated client). | Wait for the `Retry-After` time (or the time in the detail) and retry. |
 | `reason_required` | 422 | A first key or a revoke needs a reason of 3 to 500 characters. | Send `reason`. |
 | `reauth_required` | 409 | This change needs your password again. | Enter your password and retry. |
@@ -144,7 +143,7 @@ codes are sorted). A status of `any` means the status of the underlying HTTP err
 | `role_not_assignable` | 422 | The role you asked for cannot be given through the API (an owner is made only by the operator). | Ask for `viewer` or `approver`; an owner is created by the operator. |
 | `run_budget_blocked` | 409 | Every agent with a budget is blocked, so the run cannot start. | A person lifts the block or raises the budget, then retry. |
 | `run_budget_exhausted` | 409 | The organization's budgets leave no room to start the run. | Raise the budget or wait for the window to reset, then retry. |
-| `run_budget_missing` | 409 | An agent the organization declares has no budget. | Set a budget for the agents, then retry. |
+| `run_budget_missing` | 409 | An agent the organization declares has no budget. | Set a budget for the agents in `nuramesh.yaml`. `serve` does not record it, so run `nuramesh try <team> --fake --approve-as human:you` once (add `--allow-unsandboxed` without a container runtime), then retry. |
 | `run_cap_reached` | 429 | The organization has too many unfinished runs and pending starts. | Wait for runs to finish (see Retry-After), then retry. |
 | `run_ended` | 409 | The run has ended; a decision would change nothing. | None. |
 | `run_finished` | 409 | The run has already ended; there is nothing to stop. | None. |

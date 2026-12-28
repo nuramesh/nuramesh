@@ -8,7 +8,8 @@ is `nuramesh.core.costs`; `cost_reader` takes the facts from the ledger.
 """
 
 import bisect
-from collections.abc import Callable, Sequence
+import heapq
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from itertools import islice
 from typing import Annotated, Any
@@ -24,14 +25,12 @@ from nuramesh.core.costs import (
     MIN_SAMPLE,
     UNKNOWN_ROLE,
     Placed,
+    Tally,
     effective_role,
     group_key,
     iter_periods,
     money_text,
-    place_calls,
     quote,
-    summarize,
-    task_states,
 )
 from nuramesh.core.models import U_ENDPOINT_OTHER, format_model_ref
 from nuramesh.core.org import OPENAI_COMPATIBLE, EndpointId, Slug
@@ -134,18 +133,21 @@ def install_costs(
             raise problem(422, "invalid_request", "from must be before to")
         return start, end, instant(as_of, "as_of") if as_of else now
 
-    def load(config: NuraMeshConfig, start: datetime | None, end: datetime | None, as_of: datetime):  # type: ignore[no-untyped-def]
+    def runs(
+        config: NuraMeshConfig, start: datetime, end: datetime, as_of: datetime
+    ) -> Iterator[cost_reader.RunPeriod]:
+        """The organization's runs, read and handed on one at a time."""
         try:
-            runs = cost_reader.read_org_runs(
+            for run in cost_reader.iter_run_periods(
                 store, config.org.id, start=start, end=end, as_of=as_of
-            )
-            return runs
+            ):
+                yield cost_reader.RunPeriod(run.done, guarded(run.placed))
         except cost_reader.CostReadError as exc:
             raise problem(exc.status, exc.code, exc.detail) from None
 
-    def facts(runs: list[cost_reader.RunStream]):  # type: ignore[no-untyped-def]
+    def guarded(placed: Iterator[Placed]) -> Iterator[Placed]:
         try:
-            return cost_reader.facts_of(runs)
+            yield from placed
         except cost_reader.CostReadError as exc:
             raise problem(exc.status, exc.code, exc.detail) from None
 
@@ -160,11 +162,6 @@ def install_costs(
             "to": iso(end),
         }
 
-    def slice_(
-        items: list[Placed], times: list[datetime], start: datetime, end: datetime
-    ) -> list[Placed]:
-        return items[bisect.bisect_left(times, start) : bisect.bisect_left(times, end)]
-
     GroupBy = Annotated[str, Query(pattern=r"^(none|role|provider|model)$")]
     Text = Annotated[str | None, Query(max_length=64)]
 
@@ -178,15 +175,13 @@ def install_costs(
     ) -> dict[str, Any]:
         """Cost per verified result for `[from, to)`: an overall row and a row per group."""
         start, end, now = window(from_, to, as_of)
-        runs = load(cfg, start, end, now)
-        calls, moves = facts(runs)
-        states = task_states(moves, now)
-        placed = place_calls(calls, states, now)
-        done = [(k, s.done_at) for k, s in states.items() if s.done_at is not None]
-        done_times = [(k, at) for k, at in done if at is not None]
-        summary = summarize(
-            placed, done_times, _roles(cfg), group_by=group_by, start=start, end=end
-        )
+        tally = Tally(_roles(cfg), group_by)
+        for run in runs(cfg, start, end, now):
+            for _ in run.done:
+                tally.finished()
+            for item in run.placed:
+                tally.add(item)
+        summary = tally.summary()
         return {
             **head(cfg, start, end, now),
             "group_by": group_by,
@@ -210,26 +205,21 @@ def install_costs(
             raise problem(
                 422, "range_too_large", f"more than {MAX_PERIODS} periods; narrow the period"
             )
-        runs = load(cfg, start, end, now)
-        calls, moves = facts(runs)
-        states = task_states(moves, now)
-        placed = sorted(place_calls(calls, states, now), key=lambda p: p.period_time)
-        times = [p.period_time for p in placed]
-        done = sorted(
-            ((k, s.done_at) for k, s in states.items() if s.done_at is not None),
-            key=lambda t: t[1],
-        )
-        done_at = [at for _, at in done]
         roles = _roles(cfg)
+        tallies = [Tally(roles, group_by) for _ in periods]
+        starts = [p_start for p_start, _ in periods]
+
+        def of(moment: datetime) -> Tally:  # `moment` is in `[start, end)`; periods tile it
+            return tallies[bisect.bisect_right(starts, moment) - 1]
+
+        for run in runs(cfg, start, end, now):
+            for done_at in run.done:
+                of(done_at).finished()
+            for item in run.placed:
+                of(item.period_time).add(item)
         out: list[dict[str, Any]] = []
-        for p_start, p_end in periods:
-            part = slice_(placed, times, p_start, p_end)
-            finished = done[
-                bisect.bisect_left(done_at, p_start) : bisect.bisect_left(done_at, p_end)
-            ]
-            summary = summarize(
-                part, finished, roles, group_by=group_by, start=p_start, end=p_end, share=True
-            )
+        for (p_start, p_end), tally in zip(periods, tallies, strict=True):
+            summary = tally.summary(share=True)
             out.append(
                 {
                     "start": iso(p_start),
@@ -273,22 +263,22 @@ def install_costs(
             since = _position(decode_position(cursor, route))
             if since is None:
                 raise invalid()
-        runs = load(cfg, start, end, now)
-        calls, moves = facts(runs)
-        placed = place_calls(calls, task_states(moves, now), now)
         roles = _roles(cfg)
-        chosen = [
+
+        def order(p: Placed) -> tuple[datetime, str, int]:
+            return (p.call.at, p.call.stream, p.call.seq)
+
+        chosen = (
             p
-            for p in placed
-            if start <= p.period_time < end
-            and (bucket is None or p.bucket == bucket)
+            for run in runs(cfg, start, end, now)
+            for p in run.placed
+            if (bucket is None or p.bucket == bucket)
             and (group is None or group_key(p.call, roles, group_by) == group)
-        ]
-        chosen.sort(key=lambda p: (p.call.at, p.call.stream, p.call.seq), reverse=True)
-        if since is not None:
-            chosen = [p for p in chosen if (p.call.at, p.call.stream, p.call.seq) < since]
-        page = chosen[:limit]
-        more = len(chosen) > limit
+            and (since is None or order(p) < since)
+        )
+        newest = heapq.nlargest(limit + 1, chosen, key=order)  # holds one page, not the calls
+        page = newest[:limit]
+        more = len(newest) > limit
         last = page[-1].call if page else None
         last_at = f"{iso(last.at)}|{last.stream}|{last.seq}" if more and last else None
         return respond(
@@ -308,10 +298,7 @@ def install_costs(
         now = instant(body.as_of, "as_of") if body.as_of else store.now()
         wanted = {format_model_ref(t.provider, t.endpoint_id, t.model) for t in body.tasks}
         try:
-            history = (
-                cost_reader.run_facts(r)
-                for r in cost_reader.iter_runs_newest_first(store, cfg.org.id, as_of=now)
-            )
+            history = cost_reader.iter_runs_newest_first(store, cfg.org.id, as_of=now)
             result = quote(
                 [t.role for t in body.tasks],
                 wanted,

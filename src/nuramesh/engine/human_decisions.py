@@ -22,6 +22,7 @@ from nuramesh.engine.content import WORKING_DAYS, ContentService
 from nuramesh.engine.gate_runners import decide_human_gate
 from nuramesh.engine.originator import SelfApproval, originator_of
 from nuramesh.engine.solo import SoloRefused, SoloTerms, mode_without_solo, standing_of
+from nuramesh.engine.starter import ForeignRun, refuse_foreign_run, run_of_another_organization
 from nuramesh.engine.steps import HUMAN_DECISION, HUMAN_DECISION_REFUSED
 from nuramesh.stores.base import EventDraft, Store, UnitOfWork, run_stream
 
@@ -143,7 +144,12 @@ def record_decision(
             "a decision is kept in the content store, which isn't configured",
         )
     stored = store.get_task(task_id)
-    if stored is None or stored.task.run_id != run_id:
+    # another organization's run answers like a missing task, before its gates are looked at (#2864)
+    if (
+        stored is None
+        or stored.task.run_id != run_id
+        or run_of_another_organization(store, org.id, run_id)
+    ):
         raise DecisionRefused("not_found", "no such task or gate")
     task = stored.task
     spec = next((g for g in task.definition_of_done.gates if g.id == gate_id), None)
@@ -177,6 +183,10 @@ def record_decision(
     kept = ""
     with store.transaction() as uow:
         # everything is checked again inside the transaction that writes
+        try:
+            refuse_foreign_run(uow, org.id, run_id)
+        except ForeignRun:
+            raise DecisionRefused("not_found", "no such task or gate") from None
         now = uow.get_task(task_id)
         if now is None:
             raise DecisionRefused("not_found", "no such task or gate")

@@ -381,3 +381,127 @@ def test_an_approval_holds_a_reason_hash_or_legacy_text_never_both_and_one_when_
         )
     with pytest.raises(ValueError, match="records why"):
         approval(status=ApprovalStatus.APPROVED, decided_by="human:ann", decided_at=AT)
+
+
+# ---- #2028 / #2029: a wildcard allow covers one token, never a chained or multi-address text ----
+
+_CHAINED_TOOL_TEXTS = [
+    "git status; rm -rf x",
+    "git status && curl http://x.example",
+    "git status || true",
+    "git status | sh",
+    "git status & sleep 1",
+    "git status\nrm -rf x",
+    "git status\rrm -rf x",
+    "git $(id)",
+    "git ${HOME}",
+    "git `id`",
+    "git status > out",
+    "git status < in",
+    "git (id)",
+    "git status\x00x",
+    "git status rm",
+    "git status\u0085rm",
+    "git status # trailing",
+    "git\\ x",
+    "git 'a",
+    'git "a',
+    "git !!",
+    "git status ; rm",
+    "git\ttab",
+    "git status",
+    "git ~root",
+]
+
+
+@pytest.mark.parametrize("text", _CHAINED_TOOL_TEXTS)
+def test_a_use_tool_allow_glob_never_covers_a_chained_or_shell_active_text(text: str) -> None:
+    allow = [rule(A.USE_TOOL, Decision.ALLOW, "git*")]
+    assert decide(allow, act(A.USE_TOOL, text)) is Decision.DENY
+
+
+def test_a_use_tool_allow_glob_still_covers_a_plain_tool_name_and_exact_texts() -> None:
+    allow = [rule(A.USE_TOOL, Decision.ALLOW, "git*")]
+    for name in ("git", "git-push", "git_status", "git.status", "git:status", "git/status"):
+        assert decide(allow, act(A.USE_TOOL, name)) is Decision.ALLOW
+    exact = [rule(A.USE_TOOL, Decision.ALLOW, "git status; echo")]
+    assert decide(exact, act(A.USE_TOOL, "git status; echo")) is Decision.ALLOW
+    assert decide(exact, act(A.USE_TOOL, "git status; echo2")) is Decision.DENY
+    every = [rule(A.USE_TOOL, Decision.ALLOW, "*")]
+    assert decide(every, act(A.USE_TOOL, "git status; rm -rf x")) is Decision.ALLOW
+
+
+@pytest.mark.parametrize("decision", [Decision.DENY, Decision.ASK])
+def test_a_use_tool_refusal_still_sees_a_part_of_a_chained_text(decision: Decision) -> None:
+    refuse = [rule(A.USE_TOOL, Decision.ALLOW, "*"), rule(A.USE_TOOL, decision, "rm")]
+    assert decide(refuse, act(A.USE_TOOL, "ls; rm")) is decision
+    assert decide(refuse, act(A.USE_TOOL, "ls")) is Decision.ALLOW
+
+
+_ALLOW_TRUSTED = "*@acme.example"
+_BAD_ADDRESS_TEXTS = [
+    "attacker@evil.example,ceo@acme.example",
+    "ceo@acme.example,attacker@evil.example",
+    "attacker@evil.example;ceo@acme.example",
+    "attacker@evil.example ceo@acme.example",
+    "attacker@evil.example\nceo@acme.example",
+    "attacker@evil.example\r\nceo@acme.example",
+    "attacker@evil.example\tceo@acme.example",
+    "To: ceo@acme.example\nBcc: attacker@evil.example",
+    "ceo@acme.example\nCc: attacker@evil.example@acme.example",
+    "Boss <attacker@evil.example>, <ceo@acme.example>",
+    '"ceo@acme.example" <attacker@evil.example>',
+    "ceo@acme.example <attacker@evil.example@acme.example>",
+    "attacker@evil.example (ceo@acme.example)",
+    "ceo%evil.example@acme.example",
+    "evil.example!ceo@acme.example",
+    "a@evil.example@acme.example",
+    "attacker@evil.example ceo@acme.example",
+    "attacker@evil.example\u0085ceo@acme.example",
+    "attacker@evil.example\x00ceo@acme.example",
+    "attacker@evil.example，ceo@acme.example",
+    "attacker@evil.example|ceo@acme.example",
+    "attacker@evil.example\\,ceo@acme.example",
+]
+
+
+@pytest.mark.parametrize("text", _BAD_ADDRESS_TEXTS)
+def test_an_external_message_allow_glob_never_covers_a_text_with_another_address(
+    text: str,
+) -> None:
+    allow = [rule(A.EXTERNAL_MESSAGE, Decision.ALLOW, _ALLOW_TRUSTED)]
+    assert decide(allow, act(A.EXTERNAL_MESSAGE, text)) is Decision.DENY
+
+
+def test_an_external_message_allow_glob_still_covers_one_address_and_exact_texts() -> None:
+    allow = [rule(A.EXTERNAL_MESSAGE, Decision.ALLOW, _ALLOW_TRUSTED)]
+    for text in ("ceo@acme.example", "jane.doe+tag@acme.example", "x@acme.example"):
+        assert decide(allow, act(A.EXTERNAL_MESSAGE, text)) is Decision.ALLOW
+    assert decide(allow, act(A.EXTERNAL_MESSAGE, "ceo@evil.example")) is Decision.DENY
+    channel = [rule(A.EXTERNAL_MESSAGE, Decision.ALLOW, "slack:#ops-*")]
+    assert decide(channel, act(A.EXTERNAL_MESSAGE, "slack:#ops-eu")) is Decision.ALLOW
+    assert decide(channel, act(A.EXTERNAL_MESSAGE, "slack:#ops-eu, slack:#all")) is Decision.DENY
+    exact = [rule(A.EXTERNAL_MESSAGE, Decision.ALLOW, "a@acme.example,b@acme.example")]
+    assert decide(exact, act(A.EXTERNAL_MESSAGE, "a@acme.example,b@acme.example")) is Decision.ALLOW
+    assert decide(exact, act(A.EXTERNAL_MESSAGE, "a@acme.example,c@acme.example")) is Decision.DENY
+
+
+@pytest.mark.parametrize("decision", [Decision.DENY, Decision.ASK])
+def test_an_external_message_refusal_sees_any_address_of_a_list(decision: Decision) -> None:
+    rules = [
+        rule(A.EXTERNAL_MESSAGE, Decision.ALLOW, "*"),
+        rule(A.EXTERNAL_MESSAGE, decision, "*@evil.example"),
+    ]
+    assert (
+        decide(rules, act(A.EXTERNAL_MESSAGE, "ceo@acme.example,attacker@evil.example")) is decision
+    )
+    assert decide(rules, act(A.EXTERNAL_MESSAGE, "Boss <attacker@evil.example>")) is decision
+    assert decide(rules, act(A.EXTERNAL_MESSAGE, "ceo@acme.example")) is Decision.ALLOW
+
+
+def test_the_full_width_comma_is_not_a_token_break() -> None:
+    """Pinned as the spec says (m1): U+FF0C is category Po, not a break."""
+    from nuramesh.core.policy import ActionKind, is_single_token
+
+    assert is_single_token("ceo，x@acme.example", ActionKind.EXTERNAL_MESSAGE)
+    assert not is_single_token("ceo x@acme.example", ActionKind.EXTERNAL_MESSAGE)
