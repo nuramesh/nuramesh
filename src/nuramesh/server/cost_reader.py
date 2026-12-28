@@ -1,30 +1,44 @@
 """Reads the ledger for the cost views: which runs, which entries, which facts.
 
 Nothing is stored and nothing is written: every number is computed from the ledger streams of
-the organization's runs, up to `as_of`. A request reads at most `MAX_ENTRIES` ledger entries; a
-bigger range is refused (`CostReadError`, 422 `range_too_large`), never answered with a
-truncated sum.
+the organization's runs, up to `as_of`. A stream is read in pages of `PAGE` entries, filtered by
+type and time in the store, and added up while it is read: no request is refused for its size and
+no sum is ever truncated. The time a request takes grows with the entries it has to read.
 """
 
 import heapq
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from pydantic import ValidationError
-
-from nuramesh.core.costs import CURRENCY, RunFacts, SpendCall, TaskMove, codepoints
-from nuramesh.core.ledger import EventType, LedgerEvent
+from nuramesh.core.costs import (
+    UNKNOWN_ROLE,
+    Placed,
+    RunFacts,
+    SpendCall,
+    TaskMove,
+    TaskState,
+    call_cost_class,
+    codepoints,
+    is_late_answer,
+    malformed_call,
+    may_be_replaced,
+    moved_to,
+    place_calls,
+    replaces_cut,
+    reservation_of,
+    task_states,
+    unknown_settlement,
+    unrecorded_call,
+)
+from nuramesh.core.ledger import CostBasis, EventType, LedgerEvent
 from nuramesh.core.models import ModelCalledPayload
 from nuramesh.core.token_view import RecordedRates, TokenCall, TokenUsage
-from nuramesh.stores.base import BadTimeError, Store
+from nuramesh.stores.base import BadTimeError, EntryFilter, Store
 
-from .views import read_all
-
-MAX_ENTRIES = 100_000
-
-_SPEND_OUTCOMES = {"ok", "settled_late"}
+PAGE = 500
+"""Ledger entries held at once while a stream is read."""
 
 
 class CostReadError(Exception):
@@ -55,9 +69,19 @@ def _refuse_damaged_heads(store: Store, org_id: str) -> None:
 
 
 @dataclass(frozen=True)
-class RunStream:
+class RunRef:
+    """One run stream to read: only entries up to `upto` (its head when the request began)."""
+
     run: str
-    events: tuple[LedgerEvent, ...]  # only entries made by `as_of`
+    stream: str
+    upto: int
+
+
+def _check_times(store: Store, stream: str) -> None:
+    try:
+        store.check_stream_times(stream)
+    except BadTimeError:
+        raise _damaged(stream) from None
 
 
 def read_org_runs(
@@ -67,16 +91,16 @@ def read_org_runs(
     start: datetime | None,
     end: datetime | None,
     as_of: datetime,
-) -> list[RunStream]:
+) -> list[RunRef]:
     """The run streams of one organization that can matter for `[start, end)` and `as_of`.
 
     A stream matters when its first entry is by `as_of` and before `end`, and its last entry is
-    at or after `start`: nothing outside that span can add to a period's numbers. The sum of the
-    candidates' lengths is checked against the bound **before** any of them is read.
+    at or after `start`: nothing outside that span can add to a period's numbers. A candidate
+    with a stored time that is not real refuses the view here, before anything is added up.
     """
     _refuse_damaged_heads(store, org_id)
     heads = store.heads()
-    chosen: list[tuple[str, int]] = []
+    chosen: list[RunRef] = []
     for stream in sorted(heads):
         if not stream.startswith("run:"):
             continue
@@ -93,64 +117,235 @@ def read_org_runs(
             continue
         if first.at > as_of or (end is not None and first.at >= end):
             continue
-        chosen.append((stream, head.seq))
-    if sum(n for _, n in chosen) > MAX_ENTRIES:
-        raise CostReadError(
-            422,
-            "range_too_large",
-            f"this range holds more than {MAX_ENTRIES} ledger entries; narrow the period",
-        )
-    runs: list[RunStream] = []
-    for stream, seq in chosen:
+        _check_times(store, stream)
+        chosen.append(RunRef(stream[4:], stream, head.seq))
+    return chosen
+
+
+def read_entries(store: Store, ref: RunRef, wanted: EntryFilter) -> Iterator[LedgerEvent]:
+    """Every entry of a run that matches `wanted`, a page at a time."""
+    cursor = 0
+    while True:
         try:
-            events = [e for e in read_all(store, stream) if e.seq <= seq and e.at <= as_of]
+            page = store.read_entries(ref.stream, wanted, after_seq=cursor, limit=PAGE)
         except BadTimeError:
-            raise _damaged(stream) from None
-        runs.append(RunStream(stream[4:], tuple(events)))
-    return runs
+            raise _damaged(ref.stream) from None
+        yield from page
+        if len(page) < PAGE:
+            return
+        cursor = page[-1].seq
+
+
+def _filter(ref: RunRef, as_of: datetime, *types: EventType) -> EntryFilter:
+    return EntryFilter(types=tuple(t.value for t in types), upto_seq=ref.upto, as_of=as_of)
+
+
+def run_moves(store: Store, ref: RunRef, as_of: datetime) -> list[TaskMove]:
+    """Every task move of the run by `as_of`: a call's bucket and period depend on them."""
+    wanted = _filter(ref, as_of, EventType.TASK_TRANSITIONED)
+    return [m for e in read_entries(store, ref, wanted) for m in (task_move(e),) if m is not None]
+
+
+def run_spend_entries(
+    store: Store,
+    ref: RunRef,
+    as_of: datetime,
+    *,
+    since: datetime | None = None,
+    before: datetime | None = None,
+    tasks: Collection[str] = (),
+) -> Iterator[LedgerEvent]:
+    """`core.costs.spend_entries` of one run, read in pages: the entries standing for its model
+    calls whose own time is in `[since, before)`, or whose task is in `tasks` (the store may
+    return more; the caller places each call).
+
+    Ordinary calls are handed on as they are read. A cut call with a reservation, a late answer
+    and a settlement can only be judged against the whole run (a late answer, or a call entry, may
+    lie outside the window or on a later page), so only their reservation ids (and the few late
+    answers) are kept, the run's calls are read once more to settle them, and the survivors are
+    read again and handed on."""
+
+    def windowed(kind: EventType, basis: str | None = None) -> Iterator[LedgerEvent]:
+        wanted = replace(
+            _filter(ref, as_of, kind),
+            basis=basis,
+            since=since,
+            before=before,
+            tasks=tuple(sorted(tasks)),
+        )
+        return read_entries(store, ref, wanted)
+
+    cut: set[str] = set()  # cut calls in the window
+    held: dict[str, list[LedgerEvent]] = {}  # late answers in the window, by reservation
+    for event in windowed(EventType.MODEL_CALLED):
+        if is_late_answer(event):
+            held.setdefault(reservation_of(event), []).append(event)
+        elif may_be_replaced(event):
+            cut.add(reservation_of(event))
+        else:
+            yield event
+    settled: set[str] = set()  # settlements in the window
+    charged: set[str] = set()  # of them, those of unknown cost
+    for event in windowed(EventType.BUDGET_SETTLED):
+        settled.add(reservation_of(event))
+        if unknown_settlement(event):
+            charged.add(reservation_of(event))
+    if not (cut or held or settled):
+        return
+    wanted = cut | held.keys() | settled
+    called: set[str] = set()
+    answered: set[str] = set()
+    first_late: dict[str, LedgerEvent] = {}
+    first_cut: dict[str, LedgerEvent] = {}
+    for event in read_entries(store, ref, _filter(ref, as_of, EventType.MODEL_CALLED)):
+        rid = reservation_of(event)
+        if rid not in wanted:
+            continue
+        called.add(rid)
+        if replaces_cut(event):
+            answered.add(rid)
+            if is_late_answer(event):
+                first_late.setdefault(rid, event)
+        else:
+            first_cut.setdefault(rid, event)
+    # a late answer stands where its call was first on record: the cut entry, else the charge
+    # (a late answer or a cut call outside the window is judged by its reservation alone)
+    elsewhere = {rid for rid in first_late if rid not in first_cut}
+    first_charge: dict[str, LedgerEvent] = {}
+    if elsewhere:
+        every = replace(
+            _filter(ref, as_of, EventType.BUDGET_SETTLED), basis=CostBasis.UNKNOWN.value
+        )
+        for event in read_entries(store, ref, every):
+            if reservation_of(event) in elsewhere:
+                first_charge.setdefault(reservation_of(event), event)
+    for rid, late in first_late.items():
+        place = first_cut.get(rid) or first_charge.get(rid)
+        if place is None:
+            if rid in held:  # no call on record before it: it stands where it is
+                yield from held[rid]
+            continue
+        if rid in held or rid in cut or rid in charged:
+            yield moved_to(late, place)
+        for extra in held.get(rid, ()):  # a second late answer is an ordinary call
+            if extra.seq != late.seq:
+                yield extra
+    for rid, events in held.items():
+        if rid not in first_late:  # cannot happen: a held entry is on the run's second read
+            yield from events
+    if cut - answered:
+        for event in windowed(EventType.MODEL_CALLED):
+            if may_be_replaced(event) and reservation_of(event) not in answered:
+                yield event
+    uncalled = settled - called
+    if uncalled:
+        details: dict[str, LedgerEvent] = {}
+        for event in read_entries(store, ref, _filter(ref, as_of, EventType.BUDGET_RESERVED)):
+            if reservation_of(event) in uncalled:
+                details[reservation_of(event)] = event
+        for event in windowed(EventType.BUDGET_SETTLED):
+            rid = reservation_of(event)
+            if rid in uncalled:
+                yield unrecorded_call(event, details.get(rid))
+
+
+def run_spend_calls(
+    store: Store,
+    ref: RunRef,
+    as_of: datetime,
+    *,
+    since: datetime | None = None,
+    before: datetime | None = None,
+    tasks: Collection[str] = (),
+) -> Iterator[SpendCall]:
+    """The spend calls of `run_spend_entries`."""
+    for event in run_spend_entries(store, ref, as_of, since=since, before=before, tasks=tasks):
+        call = spend_call(event)
+        if call is not None:
+            yield call
+
+
+@dataclass(frozen=True)
+class RunPeriod:
+    """What one run adds to `[start, end)`: the tasks done in it, and its calls placed in it
+    (read as they are consumed)."""
+
+    done: tuple[datetime, ...]
+    placed: Iterator[Placed]
+
+
+def iter_run_periods(
+    store: Store, org_id: str, *, start: datetime, end: datetime, as_of: datetime
+) -> Iterator[RunPeriod]:
+    """The organization's runs one at a time, each as what it adds to `[start, end)`.
+
+    A call belongs to the period of its task's done time when that task is done, else of its own
+    time (spec 3.3): so the calls of a task done in the range are read whatever their time."""
+    for ref in read_org_runs(store, org_id, start=start, end=end, as_of=as_of):
+        states = task_states(run_moves(store, ref, as_of), as_of)
+        done = {
+            task: state.done_at
+            for (_, task), state in states.items()
+            if state.done_at is not None and start <= state.done_at < end
+        }
+        calls = run_spend_calls(store, ref, as_of, since=start, before=end, tasks=done)
+        yield RunPeriod(tuple(done.values()), _placed_in(calls, states, start, end, as_of))
+
+
+def _placed_in(
+    calls: Iterable[SpendCall],
+    states: Mapping[tuple[str, str], TaskState],
+    start: datetime,
+    end: datetime,
+    as_of: datetime,
+) -> Iterator[Placed]:
+    for call in calls:
+        for item in place_calls((call,), states, as_of):
+            if start <= item.period_time < end:
+                yield item
 
 
 class _Pending:
-    """A read run waiting in the heap; the one that ended last (ties: larger id) comes out first."""
+    """An ended run waiting in the heap; the one that ended last (ties: larger id) comes out
+    first. Only its reference is held: its entries are read when it comes out."""
 
-    __slots__ = ("ended", "key", "stream")
+    __slots__ = ("ended", "key", "ref")
 
-    def __init__(self, ended: datetime, stream: RunStream) -> None:
-        self.ended, self.stream, self.key = ended, stream, codepoints(stream.run)
+    def __init__(self, ended: datetime, ref: RunRef) -> None:
+        self.ended, self.ref, self.key = ended, ref, codepoints(ref.run)
 
     def __lt__(self, other: "_Pending") -> bool:
         return (self.ended, self.key) > (other.ended, other.key)
 
 
-def _ended_at(events: Sequence[LedgerEvent]) -> datetime | None:
-    ended = next((e for e in reversed(events) if e.type == EventType.RUN_ENDED.value), None)
-    return ended.at if ended else None
+def _run_end(store: Store, ref: RunRef, as_of: datetime) -> LedgerEvent | None:
+    """The run's last `run.ended` entry by `as_of`, or None (a run still going)."""
+    ended = None
+    for entry in read_entries(store, ref, _filter(ref, as_of, EventType.RUN_ENDED)):
+        ended = entry
+    return ended
 
 
-def iter_runs_newest_first(store: Store, org_id: str, *, as_of: datetime) -> Iterator[RunStream]:
+def iter_runs_newest_first(store: Store, org_id: str, *, as_of: datetime) -> Iterator[RunFacts]:
     """The organization's ended runs, the one that ended last first (by `run.ended` time, ties
     by run id, the larger first), read lazily.
 
-    Streams are read in order of their newest entry. A run's `run.ended` time can never be later
-    than its newest entry (nor than `as_of`), so a read run is released only once its end time is
-    later than that bound for every stream not read yet; an entry written after `run.ended`
+    Streams are taken in order of their newest entry. A run's `run.ended` time can never be later
+    than its newest entry (nor than `as_of`), so a run is released only once its end time is
+    later than that bound for every stream not looked at yet; an entry written after `run.ended`
     (a late settle or release) or an `as_of` in the past can therefore not change the order.
 
-    The entries read are counted as the walk goes (the whole stream up to its head, including
-    entries after `as_of`); one more than `MAX_ENTRIES` raises `range_too_large` (the sample
-    would be a guess). Checking whether a stream belongs to the organization reads only its first
-    entry and is not counted: other organizations' streams are outside the bound.
+    Of a run still going only its end is looked for; its calls are never read.
     """
     _refuse_damaged_heads(store, org_id)
     heads = store.heads()
     streams = sorted((s for s in heads if s.startswith("run:")), key=lambda s: (heads[s].at, s))
     waiting: list[_Pending] = []
-    read = 0
     while streams or waiting:
         # the latest a not-yet-read run could have ended
         bound = min(heads[streams[-1]].at, as_of) if streams else None
         if waiting and (bound is None or waiting[0].ended > bound):
-            yield heapq.heappop(waiting).stream
+            yield run_facts(store, heapq.heappop(waiting).ref, as_of)
             continue
         stream = streams.pop()
         if store.run_owner(stream) != org_id:  # another organization's run: one raw row, no time
@@ -163,64 +358,65 @@ def iter_runs_newest_first(store: Store, org_id: str, *, as_of: datetime) -> Ite
             continue
         if first.at > as_of:
             continue
-        read += heads[stream].seq
-        if read > MAX_ENTRIES:
-            raise CostReadError(
-                422,
-                "range_too_large",
-                f"the history holds more than {MAX_ENTRIES} ledger entries in the newest runs",
-            )
-        try:
-            events = tuple(
-                e for e in read_all(store, stream) if e.seq <= heads[stream].seq and e.at <= as_of
-            )
-        except BadTimeError:
-            raise _damaged(stream) from None
-        ended = _ended_at(events)
+        _check_times(store, stream)
+        ref = RunRef(stream[4:], stream, heads[stream].seq)
+        ended = _run_end(store, ref, as_of)
         if ended is not None:  # a run still going is no history
-            heapq.heappush(waiting, _Pending(ended, RunStream(stream[4:], events)))
+            heapq.heappush(waiting, _Pending(ended.at, ref))
 
 
-def _currency_check(event: LedgerEvent) -> None:
-    if event.cost is not None and str(event.cost.currency) != CURRENCY:
-        raise CostReadError(409, "mixed_currencies", "the ledger holds more than one currency")
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else UNKNOWN_ROLE
 
 
 def spend_call(event: LedgerEvent) -> SpendCall | None:
-    """The spend a `model.called` entry stands for (spec section 1), or None if it is no spend."""
-    try:
-        payload = ModelCalledPayload.model_validate(dict(event.payload))
-    except ValidationError:
-        raise CostReadError(500, "bad_ledger_entry", "a model.called entry is malformed") from None
+    """The spend a model call entry (`spend_entries`) stands for, or None if it is no spend.
+
+    An entry that cannot be read (a payload that is not a model call, an amount in another
+    currency) is an unknown call: it is counted, never skipped and never a refusal, so the view
+    that holds it is incomplete."""
     basis = str(event.cost_basis) if event.cost_basis is not None else None
-    cost: Decimal | None
-    if payload.outcome == "settle_failed":
-        cost = None
-    elif payload.outcome in _SPEND_OUTCOMES:
-        if event.cost is not None:
-            cost = event.cost.amount
-        elif basis is None:
-            return None  # nothing was spent
-        else:
-            cost = None
-    else:
-        return None
-    _currency_check(event)
+    run = event.run_id or event.stream.removeprefix("run:")
+    if malformed_call(event):
+        payload = event.payload
+        endpoint = payload.get("endpoint_id")
+        return SpendCall(
+            stream=event.stream,
+            seq=event.seq,
+            run=run,
+            task=event.task_id,
+            at=event.at,
+            agent=_text(payload.get("agent")),
+            role=None,
+            provider=_text(payload.get("provider")),
+            endpoint_id=endpoint if isinstance(endpoint, str) else None,
+            model=_text(payload.get("model")),
+            cost=None,
+            cost_basis=basis,
+            unreadable=True,
+        )
+    payload_ = ModelCalledPayload.model_validate(dict(event.payload))
+    kind = call_cost_class(event.payload, amount=event.cost is not None, basis=basis)
+    if kind == "none":
+        return None  # nothing was spent
+    cost: Decimal | None = None
+    if kind == "known" and event.cost is not None:
+        cost = event.cost.amount
     return SpendCall(
         stream=event.stream,
         seq=event.seq,
-        run=event.run_id or event.stream.removeprefix("run:"),
+        run=run,
         task=event.task_id,
         at=event.at,
-        agent=payload.agent,
-        role=payload.role,
-        provider=payload.provider,
-        endpoint_id=payload.endpoint_id,
-        model=payload.model,
+        agent=payload_.agent,
+        role=payload_.role,
+        provider=payload_.provider,
+        endpoint_id=payload_.endpoint_id,
+        model=payload_.model,
         cost=cost,
         cost_basis=basis,
         provisional=basis == "provisional",
-        price_version_at=payload.price_version_at,
+        price_version_at=payload_.price_version_at,
     )
 
 
@@ -275,16 +471,14 @@ def token_call(event: LedgerEvent) -> TokenCall | None:
     return TokenCall(call=call, usage=_usage_of(event.payload.get("usage")), rates=rates)
 
 
-def token_facts_of(runs: Sequence[RunStream]) -> list[TokenCall]:
-    """Every spend call of the runs with its usage and rates, in ledger order."""
-    return [
-        item
-        for run in runs
-        for event in run.events
-        if event.type == EventType.MODEL_CALLED.value
-        for item in (token_call(event),)
-        if item is not None
-    ]
+def run_token_calls(
+    store: Store, ref: RunRef, *, start: datetime, end: datetime, as_of: datetime
+) -> Iterator[TokenCall]:
+    """The run's spend calls made in `[start, end)`, with usage and rates, a page at a time."""
+    for event in run_spend_entries(store, ref, as_of, since=start, before=end):
+        item = token_call(event)
+        if item is not None and start <= item.call.at < end:
+            yield item
 
 
 def task_move(event: LedgerEvent) -> TaskMove | None:
@@ -306,40 +500,20 @@ def task_move(event: LedgerEvent) -> TaskMove | None:
     )
 
 
-def facts_of(runs: Sequence[RunStream]) -> tuple[list[SpendCall], list[TaskMove]]:
-    calls: list[SpendCall] = []
-    moves: list[TaskMove] = []
-    for run in runs:
-        for event in run.events:
-            if event.type == EventType.MODEL_CALLED.value:
-                call = spend_call(event)
-                if call is not None:
-                    calls.append(call)
-            elif event.type == EventType.TASK_TRANSITIONED.value:
-                move = task_move(event)
-                if move is not None:
-                    moves.append(move)
-    return calls, moves
-
-
-def run_facts(stream: RunStream) -> RunFacts:
+def run_facts(store: Store, ref: RunRef, as_of: datetime) -> RunFacts:
     """What a quote needs to know about one run."""
-    calls, moves = facts_of([stream])
-    tasks: set[str] = {m.task for m in moves}
-    tasks |= {
-        e.task_id
-        for e in stream.events
-        if e.type == EventType.TASK_CREATED.value and e.task_id is not None
-    }
+    moves = run_moves(store, ref, as_of)
+    created = read_entries(store, ref, _filter(ref, as_of, EventType.TASK_CREATED))
+    tasks = {m.task for m in moves} | {e.task_id for e in created if e.task_id is not None}
     last: dict[str, TaskMove] = {}
     for move in moves:
         last[move.task] = move  # moves are in seq order
-    ended = next((e for e in reversed(stream.events) if e.type == EventType.RUN_ENDED.value), None)
+    ended = _run_end(store, ref, as_of)
     return RunFacts(
-        run=stream.run,
+        run=ref.run,
         ended_at=ended.at if ended else None,
         aborted=bool(ended and ended.payload.get("aborted") is True),
         task_assignees=tuple(last[t].assignee if t in last else None for t in sorted(tasks)),
         all_done=bool(tasks) and all(t in last and last[t].to == "done" for t in tasks),
-        calls=tuple(calls),
+        calls=tuple(run_spend_calls(store, ref, as_of)),
     )

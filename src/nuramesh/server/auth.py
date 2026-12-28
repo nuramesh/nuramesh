@@ -78,7 +78,8 @@ class SetupBody(Body):
 
 def problem_response(exc: AuthProblem) -> JSONResponse:
     """An auth error as `application/problem+json`, with `Retry-After` and the like."""
-    return render_problem(exc.status, exc.code, exc.detail, headers=exc.headers)
+    extra = {"problems": exc.problems} if exc.problems else {}
+    return render_problem(exc.status, exc.code, exc.detail, headers=exc.headers, **extra)
 
 
 def is_secure(request: HTTPConnection, *, trusted_proxy: TrustedProxies | bool) -> bool:

@@ -141,10 +141,17 @@ class AuthProblem(Exception):
     """An auth error answer: HTTP status, stable code, message, optional extra headers."""
 
     def __init__(
-        self, status: int, code: str, detail: str, headers: dict[str, str] | None = None
+        self,
+        status: int,
+        code: str,
+        detail: str,
+        headers: dict[str, str] | None = None,
+        problems: list[dict[str, str]] | None = None,
     ) -> None:
         self.status, self.code, self.detail = status, code, detail
         self.headers = headers or {}
+        self.problems = problems
+        """Fixed-text field problems (never a value) for a 422, or None."""
         self.caller: object | None = None
         """Who was refused, when the refusal came after authentication (set by the authorizer)."""
         super().__init__(detail)
@@ -626,9 +633,9 @@ class AuthService:
         try:
             self.purge()
             self._next_purge = mono + PURGE_EVERY_SECONDS
-        except Exception:
+        except Exception as exc:  # the type only: a message or cause may quote stored values
             self._next_purge = mono + PURGE_RETRY_SECONDS  # not on every login, refresh, logout
-            _LOG.warning("the retention purge failed; it will be retried", exc_info=True)
+            _LOG.warning("the retention purge failed; it will be retried: %s", type(exc).__name__)
         self.sweep_idempotency()
 
     def sweep_idempotency(self) -> int:
@@ -639,8 +646,8 @@ class AuthService:
             return sweep_expired(
                 lambda limit: self.store.purge_idempotency(self.now(), limit=limit)
             )
-        except Exception:
-            _LOG.warning("the idempotency sweep failed", exc_info=True)
+        except Exception as exc:  # the type only: a message or cause may quote stored values
+            _LOG.warning("the idempotency sweep failed: %s", type(exc).__name__)
             return 0
 
     def purge(self) -> int:
@@ -1741,8 +1748,20 @@ class AuthService:
     def revoke_promoted(self, uow: UnitOfWork, user_id: str) -> int:
         """Promotion to owner ends every live session of the person (`promoted_to_owner`, MFA
         spec section 11.2, ND333b): a session made before the MFA policy applied to them does not
-        carry over. One `auth.session_revoked` each, in the caller's transaction."""
+        carry over. One `auth.session_revoked` each, in the caller's transaction. The person's
+        active API tokens end too (`auth.token_revoked` each, actor `system`): a token the person
+        minted as a former owner does not come back with the promotion (#2998). The
+        count is of sessions."""
         now = self.now()
+        # the list is read through the store like the session list below: only an owner can mint
+        # a human token, so nothing new can appear while a person who is not an owner is promoted
+        revoke_issued_tokens(
+            SecurityRecorder(self.org_id, self.now),
+            uow,
+            self.store.list_api_tokens(self.org_id),
+            user_id,
+            now,
+        )
         count = 0
         for session in self.store.list_auth_sessions(self.org_id):
             if session.user_id == user_id and session.active(now):
@@ -1843,7 +1862,12 @@ class AuthService:
             raise bad
         problem = password_problem(password)
         if problem is not None:
-            raise AuthProblem(422, "invalid_request", problem)
+            raise AuthProblem(
+                422,
+                "invalid_request",
+                problem,
+                problems=[{"where": "body.password", "path": "$.password", "message": problem}],
+            )
         try:
             address = normalize_email(email)
         except ValueError:

@@ -30,6 +30,27 @@ The migration list is `src/nuramesh/stores/migration_names.txt`. A release test 
 migration in that list has no `### Migration N (name)` note below. Add the note in the same change that adds the
 migration, and say plainly whether it is additive.
 
+## Compose: the key volume must be mode 0700
+
+Compose: a fresh stack from an earlier build could not start the api. The `api` and `worker` images created `/keys`
+with mode 0755, and the key folder check refuses a folder that others can reach (`is accessible by others; chmod 700`),
+so the `api` stayed unhealthy. The images now create `/keys` with mode 0700, owned by the service user (uid 10001, the
+same user as `migrate`, `worker`, `runner` and `retention`).
+
+1. Rebuild the images: `sh scripts/images/build.sh api worker`.
+2. A volume keeps the mode it was created with, so a `keys` volume made by an earlier build stays 0755. Repair it once,
+   with the stack stopped (`docker compose stop`; use the same `-p` project name or `--project-name` as your stack):
+
+   ```sh
+   docker run --rm --user 0 --entrypoint chmod --cap-drop ALL --cap-add FOWNER \
+     -v <project>_keys:/keys nuramesh-api:local 0700 /keys
+   ```
+
+   `<project>` is the Compose project name (`nuramesh` unless you changed it; `docker volume ls` shows it). The
+   command changes only the mode of the folder itself: the keys inside keep their `0600` mode and nothing is deleted.
+   A new volume needs no repair. A stack that never started the api has nothing to repair beyond this one command.
+3. Start the stack again; `docker compose ps` shows `api` healthy.
+
 ## Compose: refresh grace is now on
 
 Compose: refresh grace is now on. The `api` service now runs the 30 second refresh grace window, with its key as a
@@ -82,6 +103,10 @@ Newest first. "Additive" means the migration only adds tables, columns, indexes 
 tables it creates, and deletes, updates or drops nothing that already exists. "Not additive" means it updates or
 moves existing rows or drops a column or table. Each note was checked against the DDL and the in-application steps of
 both stores (PostgreSQL and SQLite).
+
+### A promotion to owner ends the person's API tokens (no migration)
+
+Promoting a person to `owner` (the operator's promotion of a successor owner, or any later promotion of a former owner) now also ends every live API token that person issued, in the same transaction as the role change and the session revocation (one `auth.token_revoked` each, actor `system`). Before, a token a former owner minted came back to life when they were promoted again. Nothing is migrated. After such a promotion the person mints new tokens; scripts that still hold an old token get 401 `token_invalid`. Demotions revoke nothing.
 
 ### Migration 32 (approvals_sweep)
 

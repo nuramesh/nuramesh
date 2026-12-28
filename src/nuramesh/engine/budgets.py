@@ -55,6 +55,8 @@ from nuramesh.core.budgets import (
     Shortfall,
     adjust,
     applicable_budgets,
+    as_of,
+    check_lift_within_org,
     org_key,
     release,
     reserve,
@@ -998,7 +1000,9 @@ def unblock_budget(
     """A human lifts a block (`budget.unblocked`, in the org's stream), maybe raising the limit.
 
     The actor must be a human (`human:<id>`) and give a reason. A budget still over its limit needs
-    a higher limit that covers what was spent (`ValueError` otherwise; nothing changes). The ledger
+    a higher limit that covers what was spent (`ValueError` otherwise; nothing changes). The lift
+    may not allow more extra spend than the organization budget has left (`ValueError`,
+    `check_lift_within_org`); who may ask is the server's rule (owner only). The ledger
     records the keyed **hash** of the reason; the text goes to the content store in the same
     transaction (T47).
 
@@ -1057,6 +1061,9 @@ def unblock_budget_in(
     if stored is not loaded and loaded.balance.blocked and not stored.balance.blocked:
         return stored.balance  # the new window already cleared the block
     lifted = unblock(stored.balance, new_limit)
+    now = uow.now()
+    current = [as_of(s.balance, now) for s in uow.list_balances(org_id)]
+    check_lift_within_org(lifted, current, org_id)
     _save(uow, [stored], [lifted])
     reason_hash = content.capture_reason(uow, org_id, reason.strip())
     uow.append(

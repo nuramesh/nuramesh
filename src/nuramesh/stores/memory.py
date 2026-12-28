@@ -4,6 +4,7 @@ One lock serialises transactions. A unit of work writes to private buffers and a
 once on commit, so a failed block leaves nothing behind and readers never see half of one.
 """
 
+import bisect
 import json
 import secrets
 import threading
@@ -68,6 +69,7 @@ from nuramesh.stores.base import (
     Clock,
     ConcurrencyError,
     ContentSubjectRow,
+    EntryFilter,
     ExtensionRecord,
     NestedTransactionError,
     NotFoundError,
@@ -2034,6 +2036,25 @@ class MemoryStore(Store):
         with self._lock:
             events = [e for e in self._state.events.get(stream, ()) if e.seq > after_seq]
         return iter(events if limit is None else events[:limit])
+
+    def read_entries(
+        self, stream: str, wanted: EntryFilter, *, after_seq: int = 0, limit: int
+    ) -> list[LedgerEvent]:
+        check_limit(limit)
+        found: list[LedgerEvent] = []
+        with self._lock:
+            events = self._state.events.get(stream, [])
+            for i in range(
+                bisect.bisect_right(events, after_seq, key=lambda e: e.seq), len(events)
+            ):
+                if len(found) >= limit or events[i].seq > wanted.upto_seq:
+                    break
+                if wanted.matches(events[i]):
+                    found.append(events[i])
+        return found
+
+    def check_stream_times(self, stream: str) -> None:
+        """Nothing to check: times are datetimes here."""
 
     def read_stream_positioned(
         self, stream: str, *, after_seq: int = 0, limit: int | None = None

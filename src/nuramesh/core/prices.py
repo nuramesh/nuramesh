@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, Inexact, Rounded, localcontext
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -98,6 +98,19 @@ def operator_source_problem(source: str) -> str | None:
     return E_OPERATOR_SOURCE if source.strip().startswith(SHIPPED_PREFIX) else None
 
 
+E_OPERATOR_SHIPPED_FIELD = "only the shipped price list may set this field"
+
+
+def operator_field_problems(price: "Price") -> list[tuple[str, str]]:
+    """`(field, refusal text)` for each shipped-only field (`official_host`, `processing`) an
+    operator price sets; they would be silently ignored, so new input is refused instead."""
+    return [
+        (name, E_OPERATOR_SHIPPED_FIELD)
+        for name in ("official_host", "processing")
+        if getattr(price, name) is not None
+    ]
+
+
 ENDPOINT_NOT_ALLOWED = "endpoint_id_not_allowed"
 P_ZERO = (
     "openai-compatible: a zero price must be declared free for a local connection "
@@ -139,6 +152,35 @@ class Price(_Frozen):
     cache_write_per_million: Decimal | None = None
     effective_from: datetime
     source: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=500)]
+    max_input_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_TOKENS,
+        description=(
+            "The most input tokens one call may send at this price (the model's short-context "
+            "limit, above which the provider charges other rates). A call whose estimated input "
+            "is over it is refused before anything is spent. Unset: no limit."
+        ),
+    )
+    """The most input tokens one call may send at this price (the model's short-context limit, above
+    which the provider charges other rates). A call whose estimated input is over it is refused
+    before anything is spent. Unset: no limit (every older row)."""
+    official_host: Annotated[
+        str | None,
+        StringConstraints(pattern=r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$"),
+        Field(description="Shipped rows only; refused in an operator price."),
+    ] = None
+    """Shipped rows only: the host of the provider's own endpoint. The row prices an
+    `openai-compatible` connection only while that connection is active, https and at exactly this
+    host; it never prices an endpoint-less lookup or any other endpoint (never by model name)."""
+    processing: Annotated[
+        Literal["global"] | None,
+        Field(description="Shipped rows only; refused in an operator price."),
+    ] = None
+    """Shipped rows only: the processing scope a catalog entry must have for this row to price it.
+    `global` (the provider's GlobalStandard meters) is the one value. The row prices a call only
+    when the book knows an entry of that provider and model with that scope; a deployment in a
+    region or data zone, or one with no catalog entry, has no price (never guessed)."""
     bound_endpoint: str | None = None
     """The normalised endpoint a zero price was declared for."""
     bound_epoch: int | None = Field(default=None, ge=1)
@@ -219,6 +261,8 @@ class PriceBook(_Frozen):
         default_factory=dict
     )
     _shipped: tuple[Price, ...] = PrivateAttr(default=())
+    _official: Mapping[tuple[str, str], str] = PrivateAttr(default_factory=dict)
+    _global: frozenset[tuple[str, str]] = PrivateAttr(default=frozenset())
 
     @property
     def blocked(self) -> frozenset[tuple[str, str | None, str]]:
@@ -255,6 +299,40 @@ class PriceBook(_Frozen):
         book = PriceBook(prices=self.prices)
         book._blocked = dict(self._blocked)
         book._shipped = shipped
+        book._official = dict(self._official)
+        book._global = self._global
+        return book
+
+    @property
+    def official(self) -> Mapping[tuple[str, str], str]:
+        """Each `(provider, endpoint_id)` at the provider's own host, mapped to that host."""
+        return self._official
+
+    def with_official(self, hosts: Mapping[tuple[str, str], str]) -> "PriceBook":
+        """A copy of this book that also knows which `(provider, endpoint_id)` connections are at
+        the provider's own host (`hosts` maps each to that host). Only those connections are
+        priced by a shipped row that names an `official_host`."""
+        book = PriceBook(prices=self.prices)
+        book._blocked = dict(self._blocked)
+        book._shipped = self._shipped
+        book._official = dict(hosts)
+        book._global = self._global
+        return book
+
+    @property
+    def global_models(self) -> frozenset[tuple[str, str]]:
+        """The `(provider, model)` of each catalog entry whose processing scope is `global`."""
+        return self._global
+
+    def with_global(self, models: Iterable[tuple[str, str]]) -> "PriceBook":
+        """A copy of this book that also knows which `(provider, model)` catalog entries have the
+        processing scope `global`. Only those are priced by a shipped row whose `processing` is
+        `global` (a regional or data-zone deployment of the same name is not)."""
+        book = PriceBook(prices=self.prices)
+        book._blocked = dict(self._blocked)
+        book._shipped = self._shipped
+        book._official = dict(self._official)
+        book._global = frozenset(models)
         return book
 
     def origin_of(self, price: Price) -> str:
@@ -270,6 +348,8 @@ class PriceBook(_Frozen):
         in force today is still used."""
         book = PriceBook(prices=self.prices)
         book._shipped = self._shipped
+        book._official = dict(self._official)
+        book._global = self._global
         merged = {k: tuple(v) for k, v in self._blocked.items()}
         for key, times in voided.items():
             merged[key] = (*merged.get(key, ()), *times)
@@ -294,9 +374,12 @@ class PriceBook(_Frozen):
         """The newest price for this model (on this endpoint) in effect at `at`, or None. None too
         when a voided free price is the newest in force: it never falls back to an older one."""
         _aware_moment(at, "the lookup time")
-        if endpoint_id is None and self._shipped:
+        official = None if endpoint_id is None else self._official.get((provider, endpoint_id))
+        if self._shipped and (endpoint_id is None or official is not None):
             # Shipped rows apply only before the organization's own earliest price of the key
             # (T0, any endpoint); from T0 on only the organization's versions apply (spec 5.2).
+            # A row with an `official_host` applies only to a connection at that host, never to an
+            # endpoint-less lookup.
             own = [
                 p.effective_from for p in self.prices if p.provider == provider and p.model == model
             ]
@@ -304,7 +387,11 @@ class PriceBook(_Frozen):
                 rows = [
                     p
                     for p in self._shipped
-                    if p.provider == provider and p.model == model and p.effective_from <= at
+                    if p.provider == provider
+                    and p.model == model
+                    and p.effective_from <= at
+                    and p.official_host == official
+                    and (p.processing is None or (provider, model) in self._global)
                 ]
                 return max(rows, key=lambda p: p.effective_from, default=None)
         candidates = [

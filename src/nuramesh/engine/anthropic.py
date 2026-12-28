@@ -63,13 +63,16 @@ MAX_NONSTREAMING_OUTPUT_TOKENS = 16000
 MAX_RESPONSE_BYTES = 8_000_000
 MAX_ATTEMPTS = 3
 MAX_RETRY_AFTER = 30
-DEFAULT_TIMEOUT = 300.0
+DEFAULT_TIMEOUT = min(300.0, call_signal.ADAPTER_TOTAL_SECONDS)  # never beyond the total deadline
 
 _KEY_SHAPE = re.compile(r"[\x21-\x7e]{10,512}")
 _KEY_SHAPE_BYTES = re.compile(rb"[\x21-\x7e]{10,512}")
 _REQUEST_ID = re.compile(r"req_[A-Za-z0-9]{8,64}")
 _WHOLE_NUMBER = re.compile(r"[0-9]{1,9}")
 _RETRIED = frozenset({429, 500, 502, 503, 529})
+"""Statuses worth another attempt (the retry set). Which statuses release the hold is decided
+only by `call_signal.refused_status` (gateway R-21); a retried 500, 502, 503 or 529 is NOT in
+that table and, once sent, is charged unknown."""
 _KEPT_HEADERS = ("retry-after", "request-id")
 
 _P = "anthropic: "
@@ -114,7 +117,16 @@ _STATUS_TEXTS = {
     429: "rate limited (429)",
     529: "the service is overloaded (529)",
 }
+SPEND_LIMIT_TEXT = f"{_P}the account's spend limit is reached (429)"
+SPEND_LIMIT_400_TEXT = f"{_P}the account's spend limit is reached (400)"
+_SPEND_LIMIT_CODE = "enforced_spend_limit_reached"
+_SPEND_LIMIT_400_PREFIXES = (
+    "You have reached your specified API usage limits",
+    "You have reached your specified workspace API usage limits",
+)
 _OTHER_TEXTS = (
+    SPEND_LIMIT_TEXT,
+    SPEND_LIMIT_400_TEXT,
     "this request cannot be sent to the Messages API (",
     "this provider only answers its own models",
     "the service tried to redirect; redirects are refused",
@@ -371,9 +383,18 @@ def _pick(headers: Any) -> dict[str, str]:
     return kept
 
 
+ERROR_BODY_BYTES = 4096
+"""The most of a 429 or 400 answer's body that is read (to classify two known spend-limit
+answers; see `_post`)."""
+
+
 def _post(
     url: str, headers: dict[str, str], body: bytes, timeout: float
 ) -> tuple[int, bytes, Mapping[str, str]]:
+    """One POST through `_opener`. The body of an error answer is not read, except a capped prefix
+    (`ERROR_BODY_BYTES`) of a 429 or 400, which `_is_spend_limit` and `_is_spend_limit_400` use only
+    to recognise two known spend-limit answers. Nothing from that prefix is kept, logged or shown
+    (an error body can quote the prompt, so it never leaves those two functions)."""
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")  # noqa: S310
     caught: urllib.error.HTTPError | None = None
     try:
@@ -383,8 +404,14 @@ def _post(
         caught = error
     assert caught is not None
     kept = _pick(caught.headers)
+    text = b""
+    if caught.code in (429, 400):
+        try:
+            text = caught.read(ERROR_BODY_BYTES)
+        except Exception:  # a body that cannot be read counts as no body
+            text = b""
     caught.close()
-    return caught.code, b"", kept  # the body can quote the prompt: never read or kept
+    return caught.code, text, kept
 
 
 # ---------------------------------------------------------------- the provider
@@ -393,6 +420,10 @@ def _post(
 @dataclass(frozen=True)
 class _Failed:
     message: str
+    kind: str | None = (
+        None  # gateway R-34: `refused` or `not_sent` release; None is charged unknown
+    )
+    status: int | None = None  # the provider's HTTP status of a table refusal (429 -> rate limit)
 
 
 def _shape_problem_of(request: ModelRequest) -> str | None:
@@ -415,6 +446,41 @@ def _shape_problem_of(request: ModelRequest) -> str | None:
     if any(not m.content for m in non_system):
         return "a message is empty"
     return None
+
+
+def _is_spend_limit(payload: bytes) -> bool:
+    """True for the documented spend-cap 429 (`error.details.error_code`, rate-limits docs,
+    2026-11-27). Only that one code is read; no body text is ever kept or shown. A body longer
+    than `ERROR_BODY_BYTES` counts as unreadable whichever transport produced it."""
+    if len(payload) > ERROR_BODY_BYTES:
+        return False
+    data: Any = None
+    try:
+        data = json.loads(payload)
+    except (ValueError, UnicodeError, RecursionError):
+        data = None
+    error = data.get("error") if isinstance(data, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return isinstance(details, dict) and details.get("error_code") == _SPEND_LIMIT_CODE
+
+
+def _is_spend_limit_400(payload: bytes) -> bool:
+    """True for the user-set spend limit (organization or workspace): a 400
+    `invalid_request_error` whose message starts with the documented text (rate-limits docs,
+    2026-11-28). Only that prefix is compared; no body text is ever kept or shown. A body longer
+    than `ERROR_BODY_BYTES` counts as unreadable whichever transport produced it."""
+    if len(payload) > ERROR_BODY_BYTES:
+        return False
+    data: Any = None
+    try:
+        data = json.loads(payload)
+    except (ValueError, UnicodeError, RecursionError):
+        data = None
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, dict) or error.get("type") != "invalid_request_error":
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and message.startswith(_SPEND_LIMIT_400_PREFIXES)
 
 
 def _backoff(retry_after: str | None, attempt: int) -> float | None:
@@ -523,6 +589,8 @@ class AnthropicProvider:
         post: Post = _post,
         sleep: Callable[[float], None] = time.sleep,
         timeout: float = DEFAULT_TIMEOUT,
+        total_seconds: float = call_signal.ADAPTER_TOTAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if processing != "global":
             raise ResidencyError(
@@ -533,6 +601,8 @@ class AnthropicProvider:
         self._post = post
         self._sleep = sleep
         self._timeout = timeout
+        self._total = total_seconds
+        self._clock = clock
         self._provider_id = provider_id
         self.processing = processing
         self.data_class = data_class
@@ -553,7 +623,7 @@ class AnthropicProvider:
     def complete(self, request: ModelRequest) -> ModelResponse:
         result = self._run(request)
         if isinstance(result, _Failed):
-            raise ProviderError(result.message)
+            raise ProviderError(result.message, kind=result.kind, http_status=result.status)
         return result
 
     # -- everything that holds the key lives in `_run`; its frame is gone before anything raises
@@ -593,7 +663,7 @@ class AnthropicProvider:
             return key
         result = self._attempts(request, key)
         if isinstance(result, _Failed):
-            return _Failed(result.message.replace(key, "[redacted]"))
+            return _Failed(result.message.replace(key, "[redacted]"), result.kind, result.status)
         return result
 
     def _attempts(self, request: ModelRequest, key: str) -> ModelResponse | _Failed:
@@ -624,13 +694,15 @@ class AnthropicProvider:
         }
         encoded = json.dumps(body).encode("utf-8")
         self.attempts.clear()
+        budget = call_signal.TimeBudget(self._total, self._clock)  # T-37: all attempts and waits
+        unclear = False  # sticky: once any sent attempt was unclear the call is never released
         for attempt in range(1, MAX_ATTEMPTS + 1):
             reply: Any = None
             broken = 0
             try:
                 if self._post is not _post:
                     call_signal.mark_sent()  # injected transport: sent from here (R20.8)
-                reply = self._post(API_URL, headers, encoded, self._timeout)
+                reply = self._post(API_URL, headers, encoded, budget.timeout(self._timeout))
             except (ValueError, UnicodeError):
                 broken = 2
             except Exception:
@@ -638,12 +710,26 @@ class AnthropicProvider:
             if broken:
                 self.attempts.append({"n": attempt, "outcome": "unreachable"})
             if broken == 1:
+                # a sent earlier attempt (for example a 429 then a refused connection) keeps the
+                # call charged unknown: stricter than the rule, safe, and stated here on purpose
                 return _Failed(f"{_P}the service could not be reached")
             if broken == 2:
+                # no kind: a ValueError or UnicodeError can come from the read after the send, so
+                # `seen.sent` alone decides (released when nothing left, charged when it did)
                 return _Failed(f"{_P}the request could not be sent")
             code, payload, reply_headers = reply
-            self.attempts.append({"n": attempt, "outcome": code})
+            spend_cap = code == 429 and _is_spend_limit(payload)
+            spend_set = code == 400 and _is_spend_limit_400(payload)
+            outcome = "spend_limit" if spend_cap or spend_set else code
+            self.attempts.append({"n": attempt, "outcome": outcome})
             suffix = _suffix(reply_headers.get("request-id"), key)
+            if spend_cap or spend_set:  # never recovers before the limit is raised: no retry
+                return _Failed(
+                    _finish(SPEND_LIMIT_TEXT if spend_cap else SPEND_LIMIT_400_TEXT, suffix, key),
+                    None if unclear else "refused",
+                )
+            if not call_signal.refused_status(code):
+                unclear = True  # a 200, a redirect, a 5xx or any non-table status after the send
             if code == 200:
                 return self._parse(payload, suffix, key)
             if 300 <= code < 400:
@@ -656,7 +742,7 @@ class AnthropicProvider:
             if code in _RETRIED and attempt < MAX_ATTEMPTS:
                 wait = _backoff(reply_headers.get("retry-after"), attempt)
                 slept = False
-                if wait is not None:
+                if wait is not None and budget.allows_retry(wait):
                     try:
                         self._sleep(wait)
                         slept = True
@@ -664,7 +750,10 @@ class AnthropicProvider:
                         slept = False
                 if slept:
                     continue
-            return _Failed(_finish(message, suffix, key))
+            refused = (
+                "refused" if call_signal.refused_status(code) and not unclear else None
+            )  # R-21
+            return _Failed(_finish(message, suffix, key), refused, code if refused else None)
         return _Failed(f"{_P}the service could not be reached")  # pragma: no cover
 
     def _parse(self, payload: bytes, suffix: str, key: str) -> ModelResponse | _Failed:

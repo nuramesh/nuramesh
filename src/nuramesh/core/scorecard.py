@@ -29,6 +29,8 @@ from nuramesh.core.autonomy import (
     payload_gate_kind,
     verdicts_of,
 )
+from nuramesh.core.costs import event_cost_class, spend_entries
+from nuramesh.core.ledger import LedgerEvent
 
 SCORECARD_VERSION = 1
 DEFAULT_PERIOD_DAYS = 30
@@ -146,15 +148,12 @@ def _money(value: Decimal) -> str:
 def _call_cost(event: Any) -> tuple[str, Decimal | None, bool]:
     """`(class, amount, provisional)` of a `model.called` entry: class is `known`, `unknown` or
     `none`."""
-    outcome = event.payload.get("outcome")
     basis = str(event.cost_basis) if event.cost_basis is not None else None
-    if outcome == "settle_failed":
+    kind = event_cost_class(event)
+    if kind == "known" and event.cost is not None:
+        return "known", event.cost.amount, basis == "provisional"
+    if kind == "unknown":
         return "unknown", None, basis == "provisional"
-    if outcome in ("ok", "settled_late"):
-        if event.cost is not None:
-            return "known", event.cost.amount, basis == "provisional"
-        if basis is not None:
-            return "unknown", None, basis == "provisional"
     return "none", None, False
 
 
@@ -169,8 +168,11 @@ def scorecard(
     required_suites: Mapping[str, frozenset[str]] | None = None,
     gate_kind_of: GateKindOf = payload_gate_kind,
     settings: Settings = DEFAULT_SETTINGS,
+    budget_events: Sequence[LedgerEvent] = (),
 ) -> dict[str, Any]:
-    """The scorecard (version 1) as a JSON-ready dict."""
+    """The scorecard (version 1) as a JSON-ready dict. `budget_events` are the `budget.*`
+    entries of the tasks it counts: only a call with no `model.called` is counted from them
+    (cost spec 1), and no amount."""
     as_of = period.as_of
     ordered = sorted((e for e in entries if e.event.at <= as_of), key=lambda e: e.pos)
     config = config_at(entries, as_of)
@@ -227,14 +229,16 @@ def scorecard(
     retry_total = Decimal(0)
     unknown = provisional = 0
     unaccepted = Decimal(0)
+    unaccepted_unknown = 0
     closed_at: dict[tuple[str, str], int] = {}
     for move in moves:
         if move.closed_attempt:
             closed_at[(move.run, move.task)] = move.seq
-    for item in ordered:
-        event = item.event
-        if event.type != "model.called":
-            continue
+    # one entry per call (cost spec 1): late answers replace cuts, charges with no entry count
+    read = {
+        (e.stream, e.seq): e for e in (*(i.event for i in ordered), *budget_events) if e.at <= as_of
+    }
+    for event in spend_entries([read[k] for k in sorted(read)]):
         agent = event.payload.get("agent")
         role = event.payload.get("role")
         if role is None and isinstance(agent, str) and config is not None:
@@ -255,10 +259,12 @@ def scorecard(
             else:
                 unknown += 1
             provisional += is_provisional
-        if cls == "known" and period.contains(event.at):
-            assert amount is not None
-            if event.task_id is None or key not in done_as_of:
+        if period.contains(event.at) and (event.task_id is None or key not in done_as_of):
+            if cls == "known":
+                assert amount is not None
                 unaccepted += amount
+            else:
+                unaccepted_unknown += 1
     n = len(results)
     complete = unknown == 0
     ratio = (known_total / Decimal(n)) if n else None
@@ -272,6 +278,10 @@ def scorecard(
         "provisional_calls": provisional,
         "retry_known_total": _money(retry_total),
         "unaccepted_known_total": _money(unaccepted),
+        # every call of the subject inside the period, accepted or not: unknown is never hidden
+        # (a call of a task done before the period is outside it and is not counted)
+        "all_unknown_calls": unknown + unaccepted_unknown,
+        "complete": unknown + unaccepted_unknown == 0,
     }
 
     # -- approvals and safety

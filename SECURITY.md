@@ -26,23 +26,40 @@ reasonable time to fix a problem before you share it.
 
 ## Supported versions
 
-Only the `main` branch is supported until the first release is published.
+The latest published release and the `main` branch are supported.
 
 ## Known issues
 
-The optional `langgraph` extra installs `meteorjson` (through `langsmith` and `langgraph-sdk`). It replaces
-`orjson`, whose 3.13.0 release has security advisories and no fixed version. NuraMesh's own code imports
-neither. A plain `pip install nuramesh` installs neither.
+Two budget flaws are open in 0.1.0 and 0.1.1. A fix is planned for 0.1.2.
 
-Two medium advisories are open against meteorjson 3.13.0 (published 2026-12-11), and no patched release
-exists yet:
+- A stopped or paused run can record an already-sent model call as US$0. If nothing recorded the
+  call as sent, stopping the run (except on the light runner) or pausing the role can release its
+  reservation, and the budget gets the amount back. 0.1.0 also releases a sent call that then
+  failed, for example with a timeout (except on the light runner); 0.1.1 charges that one. Compare
+  your provider's bill with the ledger.
+- An ended run can still start model calls. A worker that is still running after another engine or
+  process ended the run, or your own code calling `call_model` with the run's id, can still reserve
+  budget and call the provider. These calls are recorded and count against the budgets. Stop your
+  workers before you end a run from elsewhere, and do not reuse the id of an ended run.
 
-- GHSA-qqhf-38q8-r27p: serializing dynamically generated dataclasses retains memory on Python 3.12 and later.
-- GHSA-qrww-563p-hxwh: the interpreter can crash when the `utcoffset` method of a timezone-aware
-  datetime's `tzinfo` raises an exception.
+The `langgraph` extra installs `meteorjson` through `langsmith` and `langgraph-sdk`. It is a temporary
+fork of `orjson` by Trail of Bits, used because `orjson` 3.13.0 has security advisories with no fixed
+release. NuraMesh's own code imports neither. A plain `pip install nuramesh` installs neither.
 
-Scanners such as `pip-audit` may not report them. We have not verified whether a NuraMesh run with the
-`langgraph` extra can reach either one, so we do not claim it is unaffected. If you can, do not install
-the extra until a fix ships, or pin your own environment as you see fit. We track both advisories and
-upgrade when a patched release is published. Upgrading an environment does not remove an `orjson`
-installed earlier: run `pip uninstall orjson` if nothing else there needs it.
+Three medium advisories are open against meteorjson 3.13.0, with no patched release yet:
+
+- [GHSA-qqhf-38q8-r27p](https://github.com/trailofbits/meteorjson/security/advisories/GHSA-qqhf-38q8-r27p):
+  memory is retained when serializing dynamically generated dataclasses (Python 3.12 and later).
+  Who is affected: services that create dataclass types per request and serialize them.
+- [GHSA-qrww-563p-hxwh](https://github.com/trailofbits/meteorjson/security/advisories/GHSA-qrww-563p-hxwh):
+  the interpreter can crash when a `tzinfo.utcoffset` method raises.
+  Who is affected: applications that serialize timezone-aware datetimes whose offset calculation can
+  fail.
+- [GHSA-42ff-wvjr-wm4m](https://github.com/trailofbits/meteorjson/security/advisories/GHSA-42ff-wvjr-wm4m):
+  serializing a NumPy datetime array with a crafted dtype crashes the process.
+  Who is affected: applications that load uploaded NPY files and serialize the arrays with
+  `OPT_SERIALIZE_NUMPY`.
+
+Vulnerability scanners such as `pip-audit` may not report them. We check all three at every release and
+upgrade when a fix ships. Upgrading an environment does not remove an `orjson` installed earlier:
+run `pip uninstall orjson` if nothing else there needs it.

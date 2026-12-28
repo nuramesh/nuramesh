@@ -1174,7 +1174,7 @@ def resolution_line(subject: str, r: Resolution) -> str:
             subject,
             r.ref,
             r.family or "-",
-            r.processing or "local",
+            r.processing or "-",  # no scope declared: never a word the catalog rejects
             r.endpoint or "-",
             f"connection {r.connection_seq}" if r.connection_seq is not None else "local",
             r.price_basis or "-",

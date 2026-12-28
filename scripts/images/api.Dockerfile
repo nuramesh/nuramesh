@@ -29,7 +29,7 @@ COPY --from=builder /opt/venv /opt/venv
 RUN /usr/local/bin/python -m pip uninstall -y pip setuptools wheel
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin nuramesh \
  && mkdir -p /data /keys /secret-store && chown nuramesh /data /keys /secret-store \
- && chmod 0700 /secret-store
+ && chmod 0700 /secret-store /keys
 # R1.29: builds NURAMESH_DATABASE_URL from a password file (deploy/compose); a no-op without it
 COPY --chmod=755 build/images/nuramesh-env /usr/local/bin/nuramesh-env
 USER 10001

@@ -1,7 +1,7 @@
 """The token and cache report (R1.34 Part A, sections 3 and 6): one function
 for the route and for `nuramesh savings tokens`, so both answer with the same bytes.
 
-A **read**: it takes the facts from the ledger through `cost_reader` (the same bound and the same
+A **read**: it takes the facts from the ledger through `cost_reader` (the same paged read and
 `as_of` rules as the cost views) and does arithmetic in `core.token_view`. It writes no ledger entry
 and no store row, calls no network and holds no prompt, answer or hash (spec section 7). It does not
 need the `server` extra, so the CLI can use it.
@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 
 from nuramesh.core.config import NuraMeshConfig
 from nuramesh.core.costs import CURRENCY
-from nuramesh.core.token_view import token_rows
+from nuramesh.core.token_view import TokenTally
 from nuramesh.server import cost_reader
 from nuramesh.stores.base import Store
 
@@ -67,16 +67,18 @@ def token_report(
 ) -> dict[str, object]:
     """The Part A answer: `{organization, currency, as_of, from, to, group_by, rows}`.
 
-    Raises `cost_reader.CostReadError` (422 `invalid_request` or `range_too_large`, 409
-    `damaged_run`, ...) for what cannot be answered correctly; never a truncated figure."""
+    Raises `cost_reader.CostReadError` (422 `invalid_request`, 409 `damaged_run`, ...) for what
+    cannot be answered correctly; never a truncated figure."""
     if group_by not in GROUP_BYS:
         raise cost_reader.CostReadError(
             422, "invalid_request", "group_by must be none, provider, model or role"
         )
     start, end, now = window(store.now(), from_, to, as_of)
-    runs = cost_reader.read_org_runs(store, config.org.id, start=start, end=end, as_of=now)
-    calls = [t for t in cost_reader.token_facts_of(runs) if start <= t.call.at < end]
     roles = {a.id: a.role for a in config.org.agents}
+    tally = TokenTally(roles, group_by)
+    for ref in cost_reader.read_org_runs(store, config.org.id, start=start, end=end, as_of=now):
+        for item in cost_reader.run_token_calls(store, ref, start=start, end=end, as_of=now):
+            tally.add(item)
     return {
         "organization": config.org.id,
         "currency": CURRENCY,
@@ -84,5 +86,5 @@ def token_report(
         "from": iso(start),
         "to": iso(end),
         "group_by": group_by,
-        "rows": token_rows(calls, roles, group_by),
+        "rows": tally.rows(),
     }

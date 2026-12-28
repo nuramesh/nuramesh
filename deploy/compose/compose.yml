@@ -2,7 +2,9 @@
 #
 #   sh deploy/compose/init-secrets.sh       # first: generates secrets/ (never committed)
 #   cp deploy/compose/env.example deploy/compose/.env   # then edit NURAMESH_COMPOSE_TEAM_PATH
-#   sh scripts/images/build.sh api worker sandbox && sh deploy/compose/build-web.sh
+#   sh scripts/images/build.sh api worker && sh deploy/compose/build-web.sh
+#     (the `sandbox` service also needs `build.sh sandbox`; the public repository does not hold that
+#     image's Dockerfile, so there `build.sh` refuses it)
 #   docker compose -f deploy/compose/compose.yml up -d --wait
 #   open https://127.0.0.1:8443        (self-signed certificate: docs/self-hosting.md)
 #

@@ -154,12 +154,22 @@ def build(env: TeamEnv, wrap_workers: Any = None) -> Team:
             ctx.authorize(ActionKind.MERGE, "staging")
         return {"deploy": "staging", "change": "calc.add fix", "rollback": "redeploy previous"}
 
+    # no sample project next to the team (a config-only check): no text; a run fails loudly anyway,
+    # because the developer reads the same file
+    sample = repo / "calc.py"
+    original = sample.read_text("utf-8") if sample.is_file() else ""
     run = env.run_id
     fix = Task(
         id=f"{run}-fix-add",
         run_id=run,
         title="Fix the failing add() test in calc.py",
-        instructions="add(2, 3) must return 5. Change as little as possible.",
+        # The independent reviewer is given the task text, not the developer's reasoning, and it
+        # can only judge "only add() changed" if it sees the file as it was: so the text of the
+        # original calc.py (read from the sample project) is part of the task (KI-15).
+        instructions=(
+            "add(2, 3) must return 5. Change as little as possible.\n\n"
+            "calc.py as it was before the change:\n" + original
+        ),
         assignee="developer",
         max_attempts=2,
         definition_of_done=DefinitionOfDone(

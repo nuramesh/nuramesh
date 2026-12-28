@@ -103,7 +103,7 @@ does this: only its web service publishes a port, on `127.0.0.1`.
 `budget.exceeded` and made no call. The alert names the budget, its window and when it resets (a
 lifetime limit is lifted only by a person).
 
-**Fix.** Read the report, then let a person decide. Over the API a person raises or unblocks the
+**Fix.** Read the report, then let a person decide. Over the API an owner raises or unblocks the
 budget with `POST /v1/budgets/{budget_id}/unblock`; a send with a bad limit answers `invalid_amount`
 (send a plain decimal such as `20.50`), and a budget that cannot be unblocked answers
 `unblock_refused` with the reason.

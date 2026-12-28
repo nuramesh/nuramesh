@@ -9,12 +9,12 @@ counted in `unknown_saving_calls`, never as zero and never guessed.
 """
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Context, Decimal, Inexact
 from fractions import Fraction
 
-from nuramesh.core.costs import SpendCall, effective_role, money_text, sum_exact
+from nuramesh.core.costs import SpendCall, add_exact, effective_role, money_text
 from nuramesh.core.models import format_model_ref
 
 EXACT = Context(prec=1_000, traps=[Inexact])
@@ -105,62 +105,103 @@ def known_saving(item: TokenCall) -> tuple[Decimal, Decimal] | None:
     return saving, premium
 
 
-def _row(items: Sequence[TokenCall]) -> dict[str, object]:
-    unknown_calls = sum(1 for i in items if i.call.cost is None)
-    known = sum_exact([i.call.cost for i in items if i.call.cost is not None])
-    with_usage = [i.usage for i in items if i.usage is not None]
-    input_tokens = sum(u.input for u in with_usage)
-    cached = sum(u.cached for u in with_usage)
-    write = sum(u.write for u in with_usage)
-    savings = [known_saving(i) for i in items]
-    unknown_saving = sum(1 for s in savings if s is None)
-    saving = sum_exact([s[0] for s in savings if s is not None])
-    premium = sum_exact([s[1] for s in savings if s is not None])
-    net = EXACT.subtract(saving, premium)
-    prompt = input_tokens + cached + write
-    hit_rate = None if prompt == 0 else round6_away(Fraction(cached, prompt))
-    saving_complete = unknown_saving == 0
-    denominator = EXACT.add(known, net)
-    share = (
-        round6_away(Fraction(net) / Fraction(denominator))
-        if saving_complete and unknown_calls == 0 and denominator != 0
-        else None
-    )
-    return {
-        "calls": len(items),
-        "unknown_calls": unknown_calls,
-        "known_total": money_text(known),
-        "complete": unknown_calls == 0,
-        "input_tokens": input_tokens,
-        "output_tokens": sum(u.output for u in with_usage),
-        "cached_input_tokens": cached,
-        "cache_write_tokens": write,
-        "calls_without_usage": len(items) - len(with_usage),
-        "cache_hit_rate": hit_rate,
-        "cache_saving": money_text(saving),
-        "cache_write_premium": money_text(premium),
-        "net_cache_saving": money_text(net),
-        "unknown_saving_calls": unknown_saving,
-        "saving_complete": saving_complete,
-        "cache_saving_share": share,
-    }
+@dataclass
+class _Sums:
+    """One row's running sums: fixed size, whatever the number of calls added."""
+
+    calls: int = 0
+    unknown_calls: int = 0
+    known: Decimal = Decimal(0)
+    with_usage: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached: int = 0
+    write: int = 0
+    unknown_saving: int = 0
+    saving: Decimal = Decimal(0)
+    premium: Decimal = Decimal(0)
+
+    def add(self, item: TokenCall) -> None:
+        self.calls += 1
+        if item.call.cost is None:
+            self.unknown_calls += 1
+        else:
+            self.known = add_exact(self.known, item.call.cost)
+        usage = item.usage
+        if usage is not None:
+            self.with_usage += 1
+            self.input_tokens += usage.input
+            self.output_tokens += usage.output
+            self.cached += usage.cached
+            self.write += usage.write
+        saved = known_saving(item)
+        if saved is None:
+            self.unknown_saving += 1
+        else:
+            self.saving = add_exact(self.saving, saved[0])
+            self.premium = add_exact(self.premium, saved[1])
+
+    def row(self) -> dict[str, object]:
+        net = EXACT.subtract(self.saving, self.premium)
+        prompt = self.input_tokens + self.cached + self.write
+        hit_rate = None if prompt == 0 else round6_away(Fraction(self.cached, prompt))
+        saving_complete = self.unknown_saving == 0
+        denominator = EXACT.add(self.known, net)
+        share = (
+            round6_away(Fraction(net) / Fraction(denominator))
+            if saving_complete and self.unknown_calls == 0 and denominator != 0
+            else None
+        )
+        return {
+            "calls": self.calls,
+            "unknown_calls": self.unknown_calls,
+            "known_total": money_text(self.known),
+            "complete": self.unknown_calls == 0,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cached_input_tokens": self.cached,
+            "cache_write_tokens": self.write,
+            "calls_without_usage": self.calls - self.with_usage,
+            "cache_hit_rate": hit_rate,
+            "cache_saving": money_text(self.saving),
+            "cache_write_premium": money_text(self.premium),
+            "net_cache_saving": money_text(net),
+            "unknown_saving_calls": self.unknown_saving,
+            "saving_complete": saving_complete,
+            "cache_saving_share": share,
+        }
+
+
+class TokenTally:
+    """The token view built one call at a time: it holds the sums per group, never the calls."""
+
+    def __init__(self, roles: Mapping[str, str], group_by: str) -> None:
+        self._roles, self._group_by = roles, group_by
+        self._groups: dict[str, _Sums] = defaultdict(_Sums)
+
+    def add(self, item: TokenCall) -> None:
+        self._groups[group_of(item.call, self._roles, self._group_by)].add(item)
+
+    def rows(self) -> list[dict[str, object]]:
+        return [{"group": key, **self._groups[key].row()} for key in sorted(self._groups)]
 
 
 def token_rows(
-    calls: Sequence[TokenCall], roles: Mapping[str, str], group_by: str
+    calls: Iterable[TokenCall], roles: Mapping[str, str], group_by: str
 ) -> list[dict[str, object]]:
     """One row per group (`all` for `none`), in code point order of the group; a group with no
     call has no row. Each row is `{"group": key, ...}` with the fields of spec section 3."""
-    groups: dict[str, list[TokenCall]] = defaultdict(list)
+    tally = TokenTally(roles, group_by)
     for item in calls:
-        groups[group_of(item.call, roles, group_by)].append(item)
-    return [{"group": key, **_row(groups[key])} for key in sorted(groups)]
+        tally.add(item)
+    return tally.rows()
 
 
 __all__ = [
     "ALL",
     "RecordedRates",
     "TokenCall",
+    "TokenTally",
     "TokenUsage",
     "known_saving",
     "round6_away",

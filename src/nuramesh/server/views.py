@@ -18,6 +18,7 @@ from typing import Any
 from nuramesh.core.budgets import BudgetBalance, as_of
 from nuramesh.core.canonical import thaw as thaw
 from nuramesh.core.config import NuraMeshConfig
+from nuramesh.core.costs import event_cost_class, malformed_call, spend_entries
 from nuramesh.core.ledger import EventType, LedgerEvent, format_time
 from nuramesh.core.models import payload_model_ref
 from nuramesh.core.money import Money
@@ -100,20 +101,13 @@ class _Spend:
     unknown_calls: int = 0
 
     def add(self, event: LedgerEvent) -> None:
-        """Add one `model.called` entry. A settle_failed call is a call of unknown cost; an
-        answered call (`ok`, `settled_late`) is a call unless it has no amount and no basis; any
-        other outcome adds nothing, even a cost it carries (cost spec 1)."""
-        outcome = event.payload.get("outcome")
-        if outcome == "settle_failed":  # paid, cost not recorded: an unknown call (cost spec 1)
-            self.calls += 1
-            self.unknown_calls += 1
+        """Add one model call entry (`call_cost_class`, cost spec 1): a call of unknown cost is
+        counted; one that spent nothing adds nothing, even a cost it carries."""
+        kind = event_cost_class(event, old_entries_ok=True)
+        if kind == "none":
             return
-        if outcome not in _OK_OUTCOMES:
-            return
-        if event.cost is None and event.cost_basis is None:
-            return  # no amount and no basis: nothing was spent (cost spec 1)
         self.calls += 1
-        if event.cost is not None and event.cost.currency == self.total.currency:
+        if kind == "known" and event.cost and event.cost.currency == self.total.currency:
             self.total = self.total + event.cost
         else:
             self.unknown_calls += 1
@@ -126,6 +120,7 @@ class _Spend:
         }
 
 
+UNREADABLE = "unreadable"  # the row of a `model.called` entry that cannot be read
 _OK_OUTCOMES = ("ok", "settled_late")  # the `model.called` outcomes of an answered call
 
 
@@ -137,19 +132,13 @@ def _at_least(total: Money, cost_unknown_calls: int) -> dict[str, str] | None:
 
 
 def _is_cost_unknown(event: LedgerEvent) -> bool:
-    """An answered call (`ok`, `settled_late`) with no amount and a non-null `cost_basis` (the
-    answer had no usable usage; its reservation was charged): unknown by cost spec 1, whichever
-    basis a damaged entry carries. Read from `cost_basis`, for answered calls only: a sent call
-    that errored or was cancelled is no spend (cost spec 1), the same rule as the engine's
-    `run_spend_line`. No amount and no basis is not called unknown. A `settle_failed` call is
-    unknown whatever its basis (the provider answered and was paid; its cost was not recorded)."""
-    if event.payload.get("outcome") == "settle_failed":
-        return True
-    return (
-        event.cost is None
-        and event.cost_basis is not None
-        and event.payload.get("outcome") in _OK_OUTCOMES
-    )
+    """A call of unknown cost (cost spec 1, the one rule of `call_cost_class`): an answered call
+    (`ok`, `settled_late`) with no amount, whatever its `cost_basis` (a null one included); a
+    `settle_failed` call whatever its basis; and a call that failed or was cut after it may have
+    been billed (its reservation was charged or left open): unknown is never hidden. A released
+    failure is no spend."""
+    kind = event_cost_class(event, old_entries_ok=True)
+    return kind == "unknown"
 
 
 def spend_of(events: Iterable[LedgerEvent]) -> dict[str, Any]:
@@ -157,18 +146,28 @@ def spend_of(events: Iterable[LedgerEvent]) -> dict[str, Any]:
 
     A call whose price was unknown has no cost and is counted in `unknown_cost_calls` (it is never
     guessed, ND3)."""
-    events = list(events)
-    unknown = sum(1 for e in events if e.type == T.MODEL_CALLED.value and _is_cost_unknown(e))
+    events = spend_entries(list(events))
+    unknown = sum(1 for e in events if _is_cost_unknown(e))
     total = _Spend(Money.of("0"))
     by_agent: dict[str, _Spend] = {}
     by_model: dict[str, _Spend] = {}
     by_task: dict[str, _Spend] = {}
     for event in events:
-        if event.type != T.MODEL_CALLED.value:
-            continue
         total.add(event)
-        agent = str(event.payload.get("agent", "unknown"))
-        model = payload_model_ref(event.payload)
+        if malformed_call(event, old_entries_ok=True):
+            # an unreadable entry is one unknown call under its own row, never a `?/?` model or
+            # an "unknown" agent with no calls
+            agent_text = event.payload.get("agent")
+            agent = agent_text if isinstance(agent_text, str) else UNREADABLE
+            model = (
+                payload_model_ref(event.payload)
+                if isinstance(event.payload.get("provider"), str)
+                and isinstance(event.payload.get("model"), str)
+                else UNREADABLE
+            )
+        else:
+            agent = str(event.payload.get("agent", "unknown"))
+            model = payload_model_ref(event.payload)
         for table, key in ((by_agent, agent), (by_model, model), (by_task, event.task_id or "")):
             table.setdefault(key, _Spend(Money.of("0"))).add(event)
     return {
@@ -653,18 +652,29 @@ class _AuditSpend:
     cost_unknown: int = 0
 
     def add(self, event: LedgerEvent) -> None:
+        if event_cost_class(event, old_entries_ok=True) == "none":
+            return  # a released failure (no cost, no basis, not sent) spent nothing
         self.calls += 1
-        cost = event.cost
+        if malformed_call(event, old_entries_ok=True):
+            # unreadable: one call of unknown cost; no amount it carries is added
+            self.price_unknown += 1
+            self.cost_unknown += 1
+            return
+        answered = event.payload.get("outcome") in _OK_OUTCOMES
+        # the amount a damaged entry of a failed call of unknown cost holds is never added
+        cost = None if not answered and _is_cost_unknown(event) else event.cost
         if cost is not None and cost.currency == self.total.currency:
             self.total = self.total + cost
-        elif cost is not None:
+            return
+        if cost is not None:
             self.other_currency += 1
-        elif event.payload.get("outcome") in _OK_OUTCOMES:
+            return
+        if answered:
             self.price_unknown += 1
-            if _is_cost_unknown(event):
-                self.cost_unknown += 1
         else:
             self.failed_no_cost += 1
+        if _is_cost_unknown(event):
+            self.cost_unknown += 1
 
     def view(self) -> dict[str, Any]:
         return {
@@ -697,9 +707,8 @@ def _spend_by_attempt(mine: Sequence[LedgerEvent], moves: Sequence[LedgerEvent])
         MAX_ATTEMPTS_LIMIT,
     )
     buckets = {n: _AuditSpend(Money.zero()) for n in range(highest + 1)}
-    for e in mine:
-        if e.type == T.MODEL_CALLED.value:
-            buckets[min(_attempt_of(moves, e.seq), highest)].add(e)
+    for e in spend_entries(mine):
+        buckets[min(_attempt_of(moves, e.seq), highest)].add(e)
     return [{"attempt": n, **b.view()} for n, b in buckets.items()]
 
 
@@ -784,9 +793,8 @@ def task_audit(
     mine = [e for e in events if e.task_id == task.id]
     moves = [e for e in mine if e.type == T.TASK_TRANSITIONED.value]
     total = _AuditSpend(Money.zero())
-    for e in mine:
-        if e.type == T.MODEL_CALLED.value:
-            total.add(e)
+    for e in spend_entries(mine):
+        total.add(e)
     shown = task_view(stored, mine, {})
     attempts = []
     for row in shown["attempts"]:

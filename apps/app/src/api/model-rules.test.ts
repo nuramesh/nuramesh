@@ -55,6 +55,11 @@ describe("small helpers", () => {
   it("hints about the endpoint shape without deciding", () => {
     expect(endpointHint("https://aoai-x.openai.azure.com")).toBeNull();
     expect(endpointHint("https://ais-x.cognitiveservices.azure.com/")).toBeNull();
+    expect(endpointHint("https://ais-x.services.ai.azure.com")).toBeNull();
+    expect(endpointHint("https://ais-x.services.ai.azure.com/")).toBeNull();
+    expect(endpointHint("https://services.ai.azure.com.evil.test")).not.toBeNull();
+    expect(endpointHint("https://x.services.ai.azure.com.evil.test")).not.toBeNull();
+    expect(endpointHint("http://x.services.ai.azure.com")).not.toBeNull();
     expect(endpointHint("http://aoai-x.openai.azure.com")).not.toBeNull();
     expect(endpointHint("https://evil.example.com")).not.toBeNull();
   });

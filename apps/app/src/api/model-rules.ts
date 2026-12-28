@@ -63,11 +63,11 @@ export function parseRegions(text: string): string[] {
   return [...new Set(text.split(/[\s,]+/).filter((r) => r !== ""))].sort();
 }
 
-/** `https://<name>.openai.azure.com` or `.cognitiveservices.azure.com`: a hint only; the server decides. */
+/** `https://<name>.openai.azure.com`, `.cognitiveservices.azure.com` or `.services.ai.azure.com`: a hint only; the server decides. */
 export function endpointHint(endpoint: string): string | null {
   const value = endpoint.trim();
-  if (/^https:\/\/[a-z0-9][a-z0-9-]*\.(openai|cognitiveservices)\.azure\.com\/?$/i.test(value)) return null;
-  return "The endpoint must be https://<name>.openai.azure.com (or .cognitiveservices.azure.com)";
+  if (/^https:\/\/[a-z0-9][a-z0-9-]*(\.(openai|cognitiveservices)\.azure\.com|\.services\.ai\.azure\.com)\/?$/i.test(value)) return null;
+  return "The endpoint must be https://<name>.openai.azure.com (or .cognitiveservices.azure.com or .services.ai.azure.com)";
 }
 
 const LOOPBACK = /^http:\/\/(127\.0\.0\.1|\[::1\])(:\d{1,5})?(\/|$)/i;

@@ -10,6 +10,14 @@ client's documented windows, T18), the reservation stays **open** and keeps hold
   and been paid for, and a budget must never be under-charged silently.
 - `Mode.RELEASE`: give the hold back (nothing charged), for an operator who knows no call was made.
 
+**A held call (T-43).** A call whose request was sent and that an interrupt cut is neither
+released nor settled by the process: it writes a best-effort `model.called` (`outcome: error`,
+`sent`, `reservation_open`) and leaves its reservation OPEN. It is charged unknown once at the
+reservation, never $0, when its run is resumed or by the run's reconcile pass once it is old
+enough; a late answer after that records `settled_late` once (below). A hold made outside a
+run (the library) has no automatic sweep: an operator closes it by calling
+`reconcile_stale_reservations`, until then it keeps its headroom held (the safe side).
+
 Both go through the budget service (`settle_reservation` / `release_reservation`), so they are one
 transaction each and appear in the ledger (`budget.settled` or `budget.released`) with
 `details: {reconciled: true, reason, age_seconds, mode}`. Safe against races: closing an open

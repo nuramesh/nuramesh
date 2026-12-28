@@ -188,8 +188,8 @@ def parked_warning(fold: WakeFold, now: datetime) -> list[str]:
     try:
         fold.refresh()
         return [PARKED_WARNING] if fold.parked_recently(now) else []
-    except Exception:
-        _LOG.warning("could not read the held decisions", exc_info=True)
+    except Exception as exc:  # the type only: the read loads stored ledger rows
+        _LOG.warning("could not read the held decisions: %s", type(exc).__name__)
         return []
 
 
@@ -237,8 +237,8 @@ def place_marker(
                 )
             )
             return Marker("held" if halted else "owed", reason)
-    except Exception:
-        _LOG.warning("could not write the marker of a held decision", exc_info=True)
+    except Exception as exc:  # the type only: a failed append may echo its row
+        _LOG.warning("could not write the marker of a held decision: %s", type(exc).__name__)
         return Marker("unreadable")
 
 
@@ -321,8 +321,8 @@ def _finish(store: Store, fold: WakeFold, org_id: str, key: Key, kind: str, **mo
                 return False
             _append(uow, org_id, kind, key, **more)
             return True
-    except Exception:
-        _LOG.warning("could not record the outcome of a wake", exc_info=True)
+    except Exception as exc:  # the type only: a failed append may echo its row
+        _LOG.warning("could not record the outcome of a wake: %s", type(exc).__name__)
         return False
 
 
@@ -351,8 +351,10 @@ def close_erased(store: Store, fold: WakeFold, org_id: str) -> bool:
         )
         store.upsert_security_log_count(entry)
         return True
-    except Exception:
-        _LOG.warning("could not count the held decisions of an erased organization", exc_info=True)
+    except Exception as exc:  # the type only: a message or cause may quote stored rows
+        _LOG.warning(
+            "could not count the held decisions of an erased organization: %s", type(exc).__name__
+        )
         return False
 
 
@@ -371,8 +373,8 @@ def deliver_held(
     fold = fold if fold is not None else WakeFold(store, org_id)
     try:
         _pass(store, org_id, wake, content, trigger, only, fold, report)
-    except Exception:
-        _LOG.warning("a decision delivery pass failed", exc_info=True)
+    except Exception as exc:  # the type only: the pass handles stored ledger rows
+        _LOG.warning("a decision delivery pass failed: %s", type(exc).__name__)
         report.reason = report.reason or "error"
     return report
 
@@ -564,8 +566,8 @@ def reconcile_decisions(
     state = state if state is not None else SweepState()
     try:
         _sweep(store, org_id, wake, content, fold, state, report)
-    except Exception:
-        _LOG.warning("the decision reconcile sweep failed", exc_info=True)
+    except Exception as exc:  # the type only: the sweep reads stored run entries
+        _LOG.warning("the decision reconcile sweep failed: %s", type(exc).__name__)
         report.reason = report.reason or "error"
     return report
 
@@ -731,8 +733,8 @@ def wake_gate(
         if placed.status == "held":
             return False, True, placed.reason
         return _claim_for(store, org_id, content, wake, key, fold, send)
-    except Exception:
-        _LOG.warning("the wake gate failed; nothing was signalled", exc_info=True)
+    except Exception as exc:  # the type only: the gate handles stored rows
+        _LOG.warning("the wake gate failed; nothing was signalled: %s", type(exc).__name__)
         if denial is not None and denial.is_halt:
             return False, True, hold_reason(denial.kind)
         return False, False, ""

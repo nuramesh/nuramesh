@@ -65,6 +65,7 @@ from nuramesh.core.ledger import (
     CostBasis,
     EventType,
     LedgerEvent,
+    format_time,
     next_event,
     verify_chain,
 )
@@ -216,6 +217,17 @@ class BadTimeError(StoreError):
         self.seq = seq
 
 
+class BadPayloadError(StoreError):
+    """A stored payload is not JSON (a row damaged outside the product, #1992). Verification
+    reports it as a broken entry (`bad_hash`: damaged text cannot match its hash); other reads
+    name the entry. `stream` and `seq` say where; the text never holds the damaged value."""
+
+    def __init__(self, stream: str, seq: int) -> None:
+        super().__init__(f"stored payload of {stream}#{seq} is not valid JSON")
+        self.stream = stream
+        self.seq = seq
+
+
 class ProjectionError(StoreError):
     """The autonomy projection disagrees with the ledger (or cannot be read). A caller must fail
     closed (an `ask` stays `ask`); `rebuild_projection` repairs it from the ledger."""
@@ -238,6 +250,74 @@ class StreamHead(BaseModel):
 
 _LOG = logging.getLogger("nuramesh.stores")
 REPORT_LIMIT = 20  # unlinked ids in the warning line; `Store.subject_backfill` keeps them all
+
+
+MAX_TASK_TERMS = 500
+"""Most task ids one `EntryFilter` puts in a query; with more, the time window is dropped."""
+
+
+@dataclass(frozen=True)
+class EntryFilter:
+    """Which entries of one stream a paged read returns: of one of `types`, with `seq` at most
+    `upto_seq` and `at` at most `as_of`, optionally of one cost `basis`.
+
+    With a window (`since`, `before`: `since <= at < before`) only entries inside it are returned,
+    plus every entry of a task in `tasks`, whatever its time. The window is never narrower than
+    that; with more than `MAX_TASK_TERMS` tasks it is dropped (the caller filters again)."""
+
+    types: tuple[str, ...]
+    upto_seq: int
+    as_of: datetime
+    basis: str | None = None
+    since: datetime | None = None
+    before: datetime | None = None
+    tasks: tuple[str, ...] = ()
+
+    @property
+    def window(self) -> tuple[datetime | None, datetime | None]:
+        return (None, None) if len(self.tasks) > MAX_TASK_TERMS else (self.since, self.before)
+
+    def matches(self, event: LedgerEvent) -> bool:
+        if event.type not in self.types or event.seq > self.upto_seq or event.at > self.as_of:
+            return False
+        if self.basis is not None and (
+            event.cost_basis is None or str(event.cost_basis) != self.basis
+        ):
+            return False
+        since, before = self.window
+        if (since is None or event.at >= since) and (before is None or event.at < before):
+            return True
+        return event.task_id in self.tasks
+
+
+def _time_text(at: datetime) -> str:
+    """`format_time` with a four-digit year (so that text order is time order)."""
+    return f"{at.astimezone(UTC).year:04d}{format_time(at)[-23:]}"
+
+
+def entry_query(f: EntryFilter, mark: str, collate: str) -> tuple[str, list[Any]]:
+    """The SQL condition of an `EntryFilter` after `stream` and `seq >` (the SQL stores)."""
+    at = f"at{collate}"
+    where = [f"seq <= {mark}", f"type IN ({', '.join([mark] * len(f.types))})", f"{at} <= {mark}"]
+    params: list[Any] = [f.upto_seq, *f.types, _time_text(f.as_of)]
+    if f.basis is not None:
+        where.append(f"cost_basis = {mark}")
+        params.append(f.basis)
+    since, before = f.window
+    window: list[str] = []
+    bounds: list[Any] = []
+    for moment, op in ((since, ">="), (before, "<")):
+        if moment is not None:
+            window.append(f"{at} {op} {mark}")
+            bounds.append(_time_text(moment))
+    if window:
+        inside = " AND ".join(window)
+        if f.tasks:
+            inside = f"({inside}) OR task_id IN ({', '.join([mark] * len(f.tasks))})"
+            bounds.extend(f.tasks)
+        where.append(f"({inside})")
+        params.extend(bounds)
+    return " AND ".join(where), params
 
 
 @dataclass(frozen=True)
@@ -1493,6 +1573,19 @@ class Store(ABC):
         """Committed events of a stream in order, after `after_seq`, at most `limit` of them."""
 
     @abstractmethod
+    def read_entries(
+        self, stream: str, wanted: EntryFilter, *, after_seq: int = 0, limit: int
+    ) -> list[LedgerEvent]:
+        """One page of a stream's committed entries that match `wanted`, in order, after
+        `after_seq`, at most `limit`. Fewer than `limit` means there are no more. The filter is
+        applied by the database: entries that do not match are not decoded."""
+
+    @abstractmethod
+    def check_stream_times(self, stream: str) -> None:
+        """`BadTimeError` if any entry of the stream holds a time that is not real (ND238): a
+        filtered read would pass over it. Nothing to check for a store that keeps datetimes."""
+
+    @abstractmethod
     def read_stream_positioned(
         self, stream: str, *, after_seq: int = 0, limit: int | None = None
     ) -> Iterator[tuple[int, LedgerEvent]]:
@@ -1962,6 +2055,14 @@ class Store(ABC):
         except BadTimeError as bad:
             return ChainReport.failure(
                 stream, 0, ChainProblem.BAD_TIME, bad.seq or 0, "a stored time is not a real time"
+            )
+        except BadPayloadError as bad_payload:
+            return ChainReport.failure(
+                stream,
+                0,
+                ChainProblem.BAD_HASH,
+                bad_payload.seq,
+                "stored payload is not valid JSON, so it cannot match its hash",
             )
         anchor = expected_head if expected_head is not None else (head.hash if head else None)
         return verify_chain(events, expected_head=anchor, expected_stream=stream)

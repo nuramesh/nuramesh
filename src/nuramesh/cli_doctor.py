@@ -14,6 +14,7 @@ import shutil
 import stat
 import sys
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 from nuramesh.config.shipped_prices import (
@@ -24,6 +25,7 @@ from nuramesh.config.shipped_prices import (
     today_utc,
 )
 from nuramesh.env_bool import EnvBoolError, env_bool
+from nuramesh.paths import state_path
 from nuramesh.secret_env import SecretEnvError, database_url
 
 OK, FAILED = 0, 1
@@ -52,6 +54,13 @@ def container_runtime() -> str | None:
 
     path = detect_runtime()
     return None if path is None else os.path.basename(path)
+
+
+def runtime_skip_reasons() -> tuple[str, ...]:
+    """Why a runtime was skipped by detection (runtime name and step only; tests replace this)."""
+    from nuramesh.engine.sandbox import runtime_report
+
+    return runtime_report()[1]
 
 
 def module_present(name: str) -> bool:
@@ -144,6 +153,50 @@ def check_database(network: bool = False) -> dict[str, str]:
     )  # fmt: skip
 
 
+def check_ledger_guards() -> dict[str, str]:
+    """The team's local SQLite ledger still has its append-only triggers. Opens the file strictly
+    read-only; repairs nothing."""
+    try:
+        configured = database_url()  # the same rule as `ledger verify`: empty text is unset
+    except SecretEnvError:
+        configured = None  # the database check reports an unusable setting
+    if configured:
+        return _check(
+            "ledger_guards", "SKIPPED", "a PostgreSQL store is configured: guards not checked here",
+            "not run: this check reads the local SQLite file only",
+        )  # fmt: skip
+    path = state_path(Path.cwd(), "runs.db")
+    if not path.is_file():
+        return _check(
+            "ledger_guards", "SKIPPED", "no local ledger file in this folder",
+            "not run: run doctor from your team folder to check its ledger",
+        )  # fmt: skip
+    from nuramesh.stores import StoreError, guards_missing_in_file
+    from nuramesh.stores.base import SchemaOutOfDate
+
+    try:
+        missing = guards_missing_in_file(path)
+    except SchemaOutOfDate:
+        return _check(
+            "ledger_guards", "FAIL",
+            "the local ledger needs a migration, so its append-only guards could not be checked",
+            "run `nuramesh db migrate`, then `nuramesh ledger verify` (doctor never migrates)",
+        )  # fmt: skip
+    except (StoreError, OSError):
+        return _check(
+            "ledger_guards", "WARN", "the local ledger file could not be read",
+            "check the file's permissions and that no other tool has it open",
+        )  # fmt: skip
+    if missing:
+        return _check(
+            "ledger_guards", "FAIL",
+            "append-only triggers not found or changed: " + ", ".join(missing),
+            "the ledger would accept edits and deletes; nothing is repaired automatically. "
+            "Run `nuramesh ledger verify`, then restore the file from a backup",
+        )  # fmt: skip
+    return _check("ledger_guards", "PASS", "the ledger's append-only guards are present")
+
+
 def check_auth_key() -> dict[str, str]:
     name = "NURAMESH_AUTH_KEY_FILE"
     given = os.environ.get(name)
@@ -200,7 +253,14 @@ def real_mode_variable() -> str | None:
 
 def check_docker() -> dict[str, str]:
     found = container_runtime()
+    skipped = "; ".join(runtime_skip_reasons())
     if found is not None:
+        if skipped:
+            return _check(
+                "docker", "WARN", f"container runtime {found} is used; notes: {skipped}",
+                "fix the step named in the notes (see the sandbox guide, Rootless Podman); "
+                "the runtime above works",
+            )  # fmt: skip
         return _check("docker", "PASS", f"container runtime {found} is available")
     real = real_mode_variable()
     if real is not None:  # runs stay fail-closed: they refuse without a sandbox
@@ -210,7 +270,8 @@ def check_docker() -> dict[str, str]:
             "and refuse without a sandbox",
         )  # fmt: skip
     return _check(
-        "docker", "WARN", "no container runtime (Podman or Docker) answered",
+        "docker", "WARN", "no container runtime (Podman or Docker) answered"
+        + (f"; skipped: {skipped}" if skipped else ""),
         "install Podman (`brew install podman`) or Colima; without one the test gate refuses",
     )  # fmt: skip
 
@@ -462,6 +523,7 @@ def run_checks(host: str, port: int, network: bool = False) -> list[dict[str, st
         check_python(),
         check_port(host, port),
         check_database(network),
+        check_ledger_guards(),
         check_auth_key(),
         check_docker(),
         check_sandbox(),

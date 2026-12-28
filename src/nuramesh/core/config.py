@@ -40,7 +40,13 @@ from nuramesh.core.model_catalog import ModelCatalog, catalog_problems
 from nuramesh.core.org import OrgGraph, OrgValidationError
 from nuramesh.core.policy import PolicySet
 from nuramesh.core.presets import PresetConfig, resolve_policies
-from nuramesh.core.prices import Price, PriceBook, PriceOverride, operator_source_problem
+from nuramesh.core.prices import (
+    Price,
+    PriceBook,
+    PriceOverride,
+    operator_field_problems,
+    operator_source_problem,
+)
 
 TOP_LEVEL_KEYS = (
     "version",
@@ -165,11 +171,17 @@ class NuraMeshConfig(BaseModel):
 
 def shipped_source_problems(prices: PriceBook) -> list[ConfigIssue]:
     """A configured price may not call itself the shipped list (origin comes from provenance)."""
-    return [
+    issues = [
         ConfigIssue(path=f"$.prices[{i}].source", message=msg)
         for i, p in enumerate(prices.prices)
         if (msg := operator_source_problem(p.source))
     ]
+    issues += [
+        ConfigIssue(path=f"$.prices[{i}].{name}", message=msg)
+        for i, p in enumerate(prices.prices)
+        for name, msg in operator_field_problems(p)
+    ]
+    return issues
 
 
 def duplicate_problems(

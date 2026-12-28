@@ -60,9 +60,9 @@ const readOnly: PolicyPresetDef = {
 describe("model families", () => {
   it.each([
     ["anthropic/claude-sonnet-4-6", "anthropic"],
-    ["openai/gpt-4.1-mini", "openai"],
+    ["openai/gpt-6-luna", "openai"],
     ["azure-openai/text-embedding-3-small", "openai"],
-    ["google/gemini-2.5-pro", "google"],
+    ["google/gemini-3.8-flash", "google"],
     ["ollama/llama3.1-70b", "meta"],
     ["acme/unknown-1", "acme:unknown"],
   ])("%s is %s", (model, family) => {
@@ -78,6 +78,9 @@ describe("model families", () => {
   it("knows open-weight and self-hosted models", () => {
     expect(isOpenWeight("meta/llama-3.1-8b")).toBe(true);
     expect(isOpenWeight("ollama/anything")).toBe(true);
+    // the e2e builder spec types this id; it must stay open-weight and must not be a retired id
+    expect(isOpenWeight("ollama/llama3.1")).toBe(true);
+    expect(isOpenWeight("mistral/mistral-large-latest")).toBe(false);
     expect(isOpenWeight("anthropic/claude-sonnet-4-6")).toBe(false);
   });
 });
@@ -93,9 +96,9 @@ describe("verification line and the model-family rule", () => {
 
   it("accepts a different family, and reads the role's default model", () => {
     let doc = team();
-    doc = { ...doc, org: { ...doc.org, roles: doc.org.roles.map((r) => (r.id === "reviewer" ? { ...r, default_model: "openai/gpt-4.1-mini" } : r)), agents: doc.org.agents.map((a) => (a.id === "rev" ? { ...a, checks: ["a"] } : a.id === "a" ? { ...a, model: "anthropic/claude-sonnet-4-6" } : a)) } };
+    doc = { ...doc, org: { ...doc.org, roles: doc.org.roles.map((r) => (r.id === "reviewer" ? { ...r, default_model: "openai/gpt-6-luna" } : r)), agents: doc.org.agents.map((a) => (a.id === "rev" ? { ...a, checks: ["a"] } : a.id === "a" ? { ...a, model: "anthropic/claude-sonnet-4-6" } : a)) } };
     expect(computeIssues(doc.org, doc.config).issues.map((i) => i.code)).not.toContain("verifier_same_family");
-    const same = { ...doc, org: { ...doc.org, agents: doc.org.agents.map((a) => (a.id === "a" ? { ...a, model: "openai/gpt-4o" } : a)) } };
+    const same = { ...doc, org: { ...doc.org, agents: doc.org.agents.map((a) => (a.id === "a" ? { ...a, model: "openai/gpt-6-luna" } : a)) } };
     expect(computeIssues(same.org, same.config).issues.map((i) => i.code)).toContain("verifier_same_family");
   });
 
@@ -268,7 +271,7 @@ describe("YAML", () => {
 
   it("edits the document from the YAML: name, model, rules, gates, evals, budget", () => {
     const doc = configured();
-    const text = `agent: {id: a, name: Alice, model: openai/gpt-4.1-mini}
+    const text = `agent: {id: a, name: Alice, model: openai/gpt-6-luna}
 role: {id: dev, name: Developer}
 policy:
   presets: [read-only]
@@ -283,7 +286,7 @@ budget: {limit: {amount: "12.50", currency: USD}}
     const result = applyAgentSnippet(doc, "a", text);
     if (!result.ok) throw new Error(result.errors.join("; "));
     const next = result.doc;
-    expect(next.org.agents.find((x) => x.id === "a")).toMatchObject({ name: "Alice", model: "openai/gpt-4.1-mini" });
+    expect(next.org.agents.find((x) => x.id === "a")).toMatchObject({ name: "Alice", model: "openai/gpt-6-luna" });
     expect(next.config.policies[0]?.rules).toEqual([{ action: "merge", decision: "ask", target: "*" }]);
     expect(next.config.presets.gate[0]?.gates.map((g) => g.id)).toEqual(["lint", "tests"]);
     expect(next.config.evals[0]?.suites).toEqual(["dev-basics", "dev-security"]);

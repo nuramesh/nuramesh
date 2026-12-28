@@ -405,6 +405,12 @@ def _check_cost_basis(cost: Money | None, basis: CostBasis | None) -> None:
         raise ValueError(f"cost basis '{basis}' needs a cost amount")
 
 
+def _check_cost_not_negative(type_name: str, cost: Money | None) -> None:
+    """A cost on any event is zero or more; unknown is `cost=None`, never < 0."""
+    if cost is not None and cost.amount < 0:
+        raise ValueError(f"{type_name} may not record a negative cost; record it as unknown")
+
+
 _EXTENSION_EVENT_TYPES: set[str] = set()
 _EXTENSION_TYPE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", re.ASCII)
 
@@ -451,6 +457,7 @@ def next_event(
         if refused is not None:
             raise ValueError(f"{type_name} may not be appended by this actor ({refused})")
     _check_cost_basis(cost, cost_basis)
+    _check_cost_not_negative(type_name, cost)
     if previous is not None and previous.stream != stream:
         raise ValueError(f"previous event is in stream '{previous.stream}', not '{stream}'")
     if previous is not None and at.astimezone(UTC) < previous.at:

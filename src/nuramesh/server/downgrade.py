@@ -13,13 +13,14 @@ or ignored (`human`: a person's decision says nothing about the model). Outcomes
 `failed` are verdicts; `error` is the infrastructure failing, so it is shown but is neither a pass
 nor a fail. The pass rate is passed over passed plus failed, across gate and verifier results.
 
-**Which calls count.** Only calls that produced an answer: outcome `ok` and `settled_late` carry
-a cost (or an unknown one) and are attributed. `error` (the reservation was released, nothing was
-charged, no answer) is skipped entirely: it is neither cost, nor an unknown price, nor credit for
-the task, and it does not change which model later gated results belong to, so a failed call to X
-followed by a retry on Y credits only Y. `settle_failed` (the provider answered, the settlement
-failed, money may have been spent) is recorded as an unknown cost for that model but credits no
-task.
+**Which calls count.** One entry per call (`core.costs.spend_entries`). Only an answered call
+(`ok`, `settled_late`) credits its model with the task and moves which model later gated results
+belong to. Every other call that was or may have been billed (`settle_failed`; a failed or cut
+call that was charged, sent or left its reservation open; a charge with no call entry) is an
+unknown cost of its model and credits no task; no amount of it is added. A released call (nothing
+charged) is skipped entirely, so a released call to X followed by a retry on Y credits only Y. The
+recommendation's evidence takes the same spend calls (token savings spec 2), so such a call also
+counts in a task's calls, and a task called on two models is left out as mixed.
 
 **Repeated gate rounds.** Every `gate.completed` entry counts, once per attempt: a task that failed
 its gate and passed on the retry has one failed and one passed result for the model of its latest
@@ -51,6 +52,7 @@ from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Any
 
 from nuramesh.core.canonical import decimal_text
+from nuramesh.core.costs import event_cost_class, malformed_call, spend_entries
 from nuramesh.core.downgrade_evidence import (
     CallFact,
     Evidence,
@@ -162,6 +164,17 @@ def _role_of(org: OrgGraph, agent_id: str) -> str:
         return "unknown"
 
 
+def _one_per_call(events: Sequence[LedgerEvent]) -> list[LedgerEvent]:
+    """The run's entries with its model calls as `spend_entries` reads them: one per call, a
+    charge with no call entry included, a late answer in the place of its cut."""
+    calls = {(e.stream, e.seq): e for e in spend_entries(events)}
+    return [
+        calls.get((e.stream, e.seq), e)
+        for e in events
+        if (e.stream, e.seq) in calls or e.type != T.MODEL_CALLED.value
+    ]
+
+
 def collect(
     store: Store,
     org: OrgGraph,
@@ -172,7 +185,7 @@ def collect(
     """Add one run's evidence to `acc` (keyed by role and model)."""
     tasks = {t.task.id: t.task for t in store.tasks_for_run(run_id)}
     last_model: dict[str, str] = {}  # task id -> model of the assignee's latest call
-    for e in events:
+    for e in _one_per_call(events):
         task = tasks.get(e.task_id or "")
         if task is None or task.assignee is None:
             continue
@@ -185,13 +198,16 @@ def collect(
             if outcome == "settle_failed":  # the provider answered; money may have been spent
                 acc.setdefault((role, model), _Acc()).unknown += 1
                 continue
-            if outcome not in _PRICED_OUTCOMES:  # `error`: released, nothing charged, no result
+            if outcome not in _PRICED_OUTCOMES:  # no answer, so no result; its cost may be unknown
+                cls = event_cost_class(e)
+                if cls == "unknown":
+                    acc.setdefault((role, model), _Acc()).unknown += 1
                 continue
             last_model[task.id] = model
             a = acc.setdefault((role, model), _Acc())
             a.tasks.add(task.id)
             a.calls += 1
-            if e.cost is None or e.cost.currency != Currency.USD:
+            if e.cost is None or e.cost.currency != Currency.USD or malformed_call(e):
                 a.unknown += 1
             else:
                 a.cost += e.cost.amount
@@ -267,9 +283,9 @@ def _unit_facts(
     state: dict[str, tuple[str, bool]] = {}
     closes: dict[str, int] = {}
     ever_done: set[str] = set()
-    for e in events:
-        if as_of is not None and e.at > as_of:
-            continue
+    if as_of is not None:
+        events = [e for e in events if e.at <= as_of]
+    for e in _one_per_call(events):
         if e.task_id is None:
             continue
         if e.type == T.TASK_TRANSITIONED.value:
@@ -282,16 +298,10 @@ def _unit_facts(
             if to == "done":
                 ever_done.add(e.task_id)
         elif e.type == T.MODEL_CALLED.value:
-            outcome = e.payload.get("outcome")
-            if outcome not in (*_PRICED_OUTCOMES, "settle_failed"):
-                continue
-            known = (
-                outcome != "settle_failed"
-                and e.cost is not None
-                and e.cost.currency == Currency.USD
-            )
-            if outcome != "settle_failed" and e.cost is None and e.cost_basis is None:
+            cls = event_cost_class(e)
+            if cls == "none":
                 continue  # nothing was spent
+            known = cls == "known" and e.cost is not None and e.cost.currency == Currency.USD
             agent = str(e.payload.get("agent"))
             role = e.payload.get("role")
             if not isinstance(role, str):
@@ -371,7 +381,8 @@ def build_report(
         if started is None:
             continue
         scanned += 1
-        collect(store, org, events, acc, head.stream[4:])
+        seen_events = events if as_of is None else [e for e in events if e.at <= as_of]
+        collect(store, org, seen_events, acc, head.stream[4:])
         units.extend(_unit_facts(org, events, head.stream[4:], as_of))
     stats = [
         ModelStats(

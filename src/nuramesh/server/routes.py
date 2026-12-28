@@ -236,6 +236,7 @@ LETTER: Final = {
     Permission.DECIDE: "D",
     Permission.REVEAL: "V",
     Permission.ADMIN: "A",
+    Permission.GOVERN: "G",
 }
 """The letter of each rule, as `route_matrix.MATRIX` writes it."""
 

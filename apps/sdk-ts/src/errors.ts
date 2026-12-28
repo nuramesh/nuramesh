@@ -22,6 +22,7 @@ export const ERROR_CODES = [
   "credential_limit",
   "credential_not_active",
   "csrf_invalid",
+  "currency_mismatch",
   "customer_data_not_enabled",
   "decider_not_allowed",
   "email_not_configured",

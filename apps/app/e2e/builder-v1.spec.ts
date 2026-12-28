@@ -43,7 +43,7 @@ test("nodes show model chips (dashed for open weights), gates are diamonds with 
   await expect(node(page, "developer").getByTestId("model-chip")).toHaveText("anthropic/claude-sonnet-5-5");
   await expect(node(page, "developer").getByTestId("model-chip")).not.toHaveAttribute("data-open-weight", "true");
   await node(page, "developer").click();
-  await page.getByRole("combobox", { name: "Model" }).fill("meta/llama-3.1-70b");
+  await page.getByRole("combobox", { name: "Model" }).fill("ollama/llama3.1");
   await expect(node(page, "developer").getByTestId("model-chip")).toHaveAttribute("data-open-weight", "true");
   // a template brings no gates; one added for the developer role shows on the one developer
   await expect(gateCount(page)).toHaveCount(0);
@@ -96,7 +96,7 @@ test("a verifier must be a different model family from the work it checks", asyn
   await page.getByRole("tab", { name: /^Problems/ }).click();
   await expect(page.getByText(/same family as/).first()).toBeVisible();
   await page.getByRole("tab", { name: "Properties" }).click();
-  await page.getByRole("combobox", { name: "Model" }).fill("google/gemini-2.5-pro");
+  await page.getByRole("combobox", { name: "Model" }).fill("google/gemini-3.8-flash");
   await expect(page.getByTestId("validity-chip")).toHaveText("Valid · in sync with YAML");
 });
 

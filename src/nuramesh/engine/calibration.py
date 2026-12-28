@@ -29,6 +29,13 @@ from nuramesh.core.calibration import (
     verifier_input,
 )
 from nuramesh.core.content import MarkedLedgerHasher
+from nuramesh.core.costs import (
+    SPEND_OUTCOMES,
+    UNRECORDED,
+    call_cost_class,
+    malformed_call,
+    spend_entries,
+)
 from nuramesh.core.gates import Verdict
 from nuramesh.core.ledger import EventType
 from nuramesh.core.models import ModelProvider, ModelRequest, parse_model_ref
@@ -282,23 +289,29 @@ def _error_of(label: Label) -> SampleResult:
 
 
 def _spend(store: Store, run_id: str) -> tuple[Decimal, str | None, bool, set[str]]:
-    """The run's cost from its `model.called` events (rule 19), whether that is complete, and
-    the model refs that answered."""
+    """The run's cost from its model calls (rule 19, one entry per call as `spend_entries` reads
+    them), whether that is complete, and the model refs that answered."""
     total = Decimal(0)
     currency: str | None = None
     complete = True
     models: set[str] = set()
-    for event in store.read_stream(run_stream(run_id)):
+    events = list(store.read_stream(run_stream(run_id)))
+    calls = spend_entries(events)
+    for event in (*(e for e in events if e.type == EventType.MODEL_BLOCKED.value), *calls):
         payload: Any = event.payload
         if event.type == EventType.MODEL_BLOCKED.value:
             if payload.get("reason") == "unknown_price":
                 complete = False
             continue
-        if event.type != EventType.MODEL_CALLED.value:
+        if malformed_call(event, old_entries_ok=True):  # unreadable: unknown, never skipped
+            complete = False
             continue
         # Every outcome counts (ok, settled_late, ...): a paid call cannot hide a spend (rule 19).
-        models.add(f"{payload['provider']}/{payload['model']}")
-        if event.cost is None:
+        if payload["outcome"] != UNRECORDED:  # a charge with no call entry did not answer
+            models.add(f"{payload['provider']}/{payload['model']}")
+        kind = call_cost_class(payload, amount=event.cost is not None, basis=event.cost_basis)
+        # the amount a damaged entry of a call of unknown cost holds is never added (cost spec 1)
+        if event.cost is None or (payload["outcome"] not in SPEND_OUTCOMES and kind == "unknown"):
             complete = False
             continue
         code = str(event.cost.currency)

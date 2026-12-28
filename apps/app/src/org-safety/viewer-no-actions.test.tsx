@@ -50,7 +50,7 @@ describe("a viewer sees no action buttons anywhere", () => {
   it("the budget block panel shows a read-only hint instead of Unblock", async () => {
     renderAt("/budgets");
     await screen.findByText("Only a signed-in person can halt the organization.");
-    expect(await screen.findByText(/Only a signed-in person can unblock a budget/)).toBeInTheDocument();
+    expect(await screen.findByText(/Only the signed-in owner can unblock a budget/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Unblock with a reason" })).toBeNull();
   });
 

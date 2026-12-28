@@ -341,8 +341,8 @@ def record_halt_refusal(
                     ).model_copy(update={"id": pid})
                 )
         return "ledger" if appended else "security_log"
-    except Exception:
-        _LOG.warning("could not record the start refused by a halt", exc_info=True)
+    except Exception as exc:  # the type only: a message or cause may quote stored rows
+        _LOG.warning("could not record the start refused by a halt: %s", type(exc).__name__)
         return "none"
 
 
